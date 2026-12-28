@@ -9,7 +9,7 @@ import { record } from "./event-core";
 import { blockEntrySteps, blockStepIds, holdsBlock, innermostBlock } from "../shared/slots";
 import { ADMISSION_CHOICES, PERMISSION_CHOICES, askChoices, askReportSummary, askHumanText, askTransitionOf, choicesOfGate, GATE_SUMMARY_MAX, outcomeTransition, isDeferred, waitsForHuman } from "../shared/gates";
 import { parse as parseYaml, stringify as toYaml } from "yaml";
-import type { DismissedFinding, GateWaitCondition, PoolPass, AfterTask, AskChoice, Attempt, AttemptAgent, FanoutChild, FanoutState, Gate, GateDecider, Job, Playbook, RateHold, Run, RunDefinition, RunStep, RunWorktree, Step, Transition, VarValue, When } from "../shared/types";
+import type { DismissedFinding, GateWaitCondition, PoolPass, AfterTask, AskChoice, Attempt, AttemptAgent, FanoutChild, FanoutState, Gate, GateDecider, Job, Playbook, RateHold, Run, RunDefinition, RunStep, RunWorktree, Step, StepHost, Transition, VarValue, When } from "../shared/types";
 import { isActive, isUnavailableHold, isAgentlessAttempt, isFanoutAttempt, isManagerless, MAX_FANOUT_PAST, MAX_POOL_PASSES, isPaused, isPipeline, isStepDone, isStepLive, isTerminal, restartBlocker, runningAfterTasks } from "../shared/types";
 import { coerceValue, formatValue, type ListItem, lookup, parseDuration, parseList, renderTemplate, replaceRefs, resolveValue, singleRef, templateRefs } from "../shared/vars";
 import { canSkipAutomaticRetro } from "../shared/cancellation";
@@ -679,7 +679,7 @@ export interface StartedStep {
 export function startAttempt(
   run: Run,
   stepId: string,
-  input: { agentId: string; brief: string; now: string; readonlySnapshot: string | null; guardUnarmed?: boolean; reportToken?: string },
+  input: { agentId: string; brief: string; now: string; readonlySnapshot: string | null; guardUnarmed?: boolean; reportToken?: string; host?: StepHost },
 ): StartedStep {
   assertLive(run, stepId);
   const step = stepDef(run, stepId);
@@ -712,6 +712,7 @@ export function startAttempt(
     inputs: Object.fromEntries(Object.entries(values).map(([name, entry]) => [name, { value: formatValue(entry.value), source: entry.source }])),
     report: null,
     ...(input.reportToken ? { reportToken: input.reportToken } : {}),
+    ...(input.host ? { host: input.host } : {}),
     lastMessage: null,
     outcome: null,
     turnEnd: null,
@@ -739,7 +740,7 @@ export function startAttempt(
   const context = {
     inputs: Object.fromEntries(Object.entries(values).map(([name, entry]) => [name, entry.value])),
     run: { id: run.id, status: run.status, failure: run.failure, jobs: jobsText(run) },
-    worktree: workDir(run),
+    worktree: input.host?.cwd ?? workDir(run),
     attempt: n,
     loop: state.loop,
   };

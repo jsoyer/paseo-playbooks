@@ -1,4 +1,4 @@
-import type { Gate, GateChoice, Playbook, Role, Run, Step, VarValue } from "../shared/types";
+import type { Gate, GateChoice, Playbook, Role, Run, Step, StepHost, VarValue } from "../shared/types";
 import { jobsText } from "./engine";
 import { replaceRefs } from "../shared/vars";
 
@@ -274,6 +274,62 @@ If you must wait for something (CI, a review, a deploy), wait inside your turn w
 foreground poll (a command that checks, sleeps and returns when done or after a time limit), then
 report. Never end your turn to wait on a Monitor, a background command or a timer: you may not be
 woken again.`;
+}
+
+/** Where a step on another host works, in the shape the prompt helpers read a run's checkout from. */
+function hostCheckout(host: StepHost): Pick<Run, "worktree" | "workspaceDir"> {
+  return { worktree: null, workspaceDir: host.cwd };
+}
+
+/**
+ * System prompt for a step agent on another connected host (ADR 2026-12-28-step-host). It has none of the plugin's tools:
+ * its result is a fenced JSON block, and its changes come back through git.
+ */
+export function remoteStepSystemPrompt(playbook: Playbook, step: Step, role: Role, host: StepHost): string {
+  const rules = agentRulesText(playbook);
+  const example = {
+    outcome: step.outcomes[0] ?? "success",
+    summary: "What you did and found",
+    outputs: Object.fromEntries(Object.entries(step.outputs).map(([name, def]) => [name, `<${def.type === "enum" ? (def.values ?? []).join(" | ") : def.type}>`])),
+  };
+  return `${roleInstructions(role, hostCheckout(host))}
+
+${GIT_STAGING_RULE}
+
+${COMMAND_RULE}
+${rules ? `\n${rules}\n` : ""}
+You are running step "${step.id}" (${role.title}) of the playbook "${playbook.title}", on another machine than the run that
+started you. Your checkout is ${host.cwd}. Nobody on the other side can read your files.
+
+If you changed files, deliver them through git: commit them on a branch, push the branch, and name it in your summary (and
+in the output meant for it, if one is declared below). Work that is not pushed is lost.
+
+You do not have the report_step_result tool. When you are done, end your last message with your result in one fenced
+\`json\` block, and nothing after it:
+
+\`\`\`json
+${JSON.stringify(example, null, 2)}
+\`\`\`
+
+- outcome: one of ${step.outcomes.map((outcome) => `"${outcome}"`).join(", ")}${step.outcomes.includes("failure") ? ' (use "failure" if you could not do the work)' : ""}
+- summary: what you did and found, for the next steps
+- outputs: ${describeOutputs(step)}
+Do not create other agents. If you must wait for something (CI, a review, a deploy), wait inside your turn with a bounded
+foreground poll: the end of your turn is read as the end of the step.`;
+}
+
+/** Closes the first message of a step agent on another host. */
+export const REMOTE_RESULT_RULE = "When you are done, push your branch if you changed files and end your last message with the fenced `json` result block described in your instructions.";
+
+/** Sent once to a step agent on another host whose turn ended without a result the plugin could record. */
+export function remoteReportReminder(stepId: string, problem: string): string {
+  return `[playbooks] Your turn ended without a usable result for step "${stepId}": ${problem}. If your work is done, answer with the fenced \`json\` block described in your instructions (outcome, summary, outputs) as the end of your message. If you are still waiting for something, keep waiting in this turn with a bounded foreground poll, then answer with the block.`;
+}
+
+/** The silence reminder of a step agent on another host. */
+export function remoteSilenceReminder(stepId: string, silentMin: number, timeoutInMin: number | null): string {
+  const why = timeoutInMin !== null ? `The timeout of step "${stepId}" fires in about ${timeoutInMin} min` : `Step "${stepId}" has shown no activity for ${silentMin} min`;
+  return `[playbooks] ${why}. If your work is done, end your turn with the fenced \`json\` result block now. If you are still waiting for something, say in one line what you are waiting for, then carry on.`;
 }
 
 /** System prompt for a gate's role decider: role instructions plus the decider protocol. */
