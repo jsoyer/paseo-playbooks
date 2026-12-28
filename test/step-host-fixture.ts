@@ -1,6 +1,8 @@
+import { execFile } from "node:child_process";
 import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { afterEach, expect, vi } from "vitest";
 import { newRun } from "../server/engine";
 import { loadPlaybooks } from "../server/loader";
@@ -29,7 +31,9 @@ ${options.head ? `${options.head}\n` : ""}${options.mode ? `manager: { mode: ${o
     outputs: { branch: {} }
 `;
 export const block = (value: unknown) => "Done.\n```json\n" + JSON.stringify(value) + "\n```";
-export const RESULT = { outcome: "success", summary: "Pushed feat/x", outputs: { branch: "feat/x" } };
+/** What the run keeps of `RESULT`. */
+export const REPORT = { outcome: "success", summary: "Pushed feat/x", outputs: { branch: "feat/x" } };
+export const RESULT = { ...REPORT, branch: "feat/x" };
 
 type Item = { item: { type: string; text: string } };
 type Status = "idle" | "error" | "permission" | "timeout";
@@ -41,7 +45,7 @@ interface FakeAgent { pending: PermissionRequest[]; id: string; options?: Record
 export function fakeDaemon(name: string) {
   const agents = new Map<string, FakeAgent>();
   /** `dropAnswers`: permission answers are sent and never arrive, as on a link that just died. `ignoreStops`: a host too slow to stop its agent yet. */
-  const state = { down: null as string | null, openError: null as string | null, dropAnswers: false, ignoreStops: false, onRefresh: null as (() => Promise<void>) | null };
+  const state = { down: null as string | null, openError: null as string | null, dropAnswers: false, ignoreStops: false, originUrl: null as string | null, onRefresh: null as (() => Promise<void>) | null };
   const answers: PermissionAnswer[] = [];
   const opened: unknown[] = [];
   const guard = () => {
@@ -108,7 +112,7 @@ export function fakeDaemon(name: string) {
     },
     agents: { ref, list: async () => ({ entries: [] }) },
     workspaces: {
-      ref: (id: string) => ({ refresh: async () => ({ id }), agents: { create } }),
+      ref: (id: string) => ({ refresh: async () => ({ id, ...(state.originUrl ? { gitRuntime: { remoteUrl: state.originUrl } } : {}) }), agents: { create } }),
       open: async (input: unknown) => {
         guard();
         if (state.openError) throw new Error(state.openError);
@@ -143,9 +147,19 @@ export function fakeDaemon(name: string) {
   return { api, agents, answers, state, opened, create, add, ask, end, drop };
 }
 
-export async function setup(options: { source?: string; autoStart?: boolean; reachable?: boolean } = {}) {
+export async function setup(options: { source?: string; autoStart?: boolean; reachable?: boolean; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "step-host-run-"));
   temps.push(dir);
+  const git = async (cwd: string, ...args: string[]) => void (await promisify(execFile)("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd }));
+  const push = (branch: string) => git(dir, "push", "-q", "origin", `HEAD:refs/heads/${branch}`);
+  const origin = path.join(dir, "origin.git");
+  if (options.branches) {
+    await git(dir, "init", "-q");
+    await git(dir, "commit", "-q", "--allow-empty", "-m", "one");
+    await git(dir, "init", "-q", "--bare", origin);
+    await git(dir, "remote", "add", "origin", origin);
+    for (const branch of options.branches) await push(branch);
+  }
   const root = path.join(dir, ".paseo/playbooks");
   await mkdir(path.join(root, "defaults"), { recursive: true });
   await cp(path.join(EXAMPLES, ".paseo/plugins/playbooks/roles"), path.join(root, "roles"), { recursive: true });
@@ -186,6 +200,6 @@ export async function setup(options: { source?: string; autoStart?: boolean; rea
   };
   const step = () => store.get("run_x")!.steps.work!;
   const settled = (status: string) => vi.waitFor(() => expect(step().status).toBe(status));
-  return { store, local, remote, client, open, runtime: await open(), step, settled };
+  return { store, origin, push, local, remote, client, open, runtime: await open(), step, settled };
 }
 export const history = (store: RunStore, type: string) => store.get("run_x")!.history.filter((event) => event.type === type).map((event) => event.detail);

@@ -874,6 +874,16 @@ export const RejectionSchema = z.strictObject({
   reason: z.string(),
 });
 
+/** Whether the branch a remote step says it pushed is on the `origin` of the run's checkout; `unverified`: it could not be checked, for the reason in `detail`. */
+export const BranchCheckSchema = z.object({
+  result: z.enum(["found", "missing", "unverified"]),
+  detail: z.string().optional(),
+  /** `found`: the commit the branch was at. */
+  commit: z.string().optional(),
+  at: z.string(),
+});
+export type BranchCheck = z.infer<typeof BranchCheckSchema>;
+
 export const AttemptSchema = z.object({
   /** Bound at review start, consumed at implementation start. Neither is authority on its own. */
   reviewReceipt: ReviewReceiptSchema.optional(),
@@ -896,6 +906,9 @@ export const AttemptSchema = z.object({
   reentryContext: z.string().optional(),
   /** The connected host the attempt's agents run on; unset on the plugin's own daemon. */
   host: StepHostSchema.optional(),
+  /** On another host: the branch the agent says it pushed, null when it changed nothing. Its own word: see `branchCheck`. */
+  branch: z.string().nullable().optional(),
+  branchCheck: BranchCheckSchema.optional(),
   /** Last assistant text when the agent ended without reporting. */
   lastMessage: z.string().nullable(),
   outcome: z.string().nullable(),

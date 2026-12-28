@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { block, history, HOST, playbook, RESULT, setup } from "../test/step-host-fixture";
+import { block, history, HOST, playbook, REPORT, RESULT, setup } from "../test/step-host-fixture";
 import { restartRun as engineRestart } from "./engine";
 import { runFull } from "./tools";
 
@@ -30,7 +30,7 @@ describe("a step on another host", () => {
     await runtime.startStep("m", "run_x", "work", "");
     remote.end("remote-1", block(RESULT));
     await settled("reported");
-    expect(step().attempts[0]).toMatchObject({ report: RESULT, turnEnd: "completed" });
+    expect(step().attempts[0]).toMatchObject({ report: REPORT, turnEnd: "completed" });
     await vi.waitFor(() => expect(local.agents.get("m")!.sent.join("\n")).toMatch(/step "work" attempt 1 reported success: Pushed feat\/x/));
     await runtime.completeStep("m", "run_x", "work", { outcome: "success" });
     expect(store.get("run_x")!.status).toBe("completed");
@@ -79,7 +79,7 @@ describe("a step on another host", () => {
     expect(step().attempts[0]!.report).toBeNull();
     remote.end("remote-1", block(RESULT));
     await settled("reported");
-    expect(step().attempts[0]!.report).toEqual(RESULT);
+    expect(step().attempts[0]!.report).toEqual(REPORT);
   });
 
   it("fails the step with a clear message when its turn fails, without moving to another provider", async () => {
@@ -172,7 +172,7 @@ describe("a remote step after a plugin restart", () => {
     remote.end("remote-1", block(RESULT));
     await open();
     await settled("reported");
-    expect(step().attempts[0]).toMatchObject({ agentId: "remote-1", host: HOST, report: RESULT });
+    expect(step().attempts[0]).toMatchObject({ agentId: "remote-1", host: HOST, report: REPORT });
     expect(remote.agents.get("remote-1")!.sent).toHaveLength(1);
   });
 

@@ -51,7 +51,7 @@ import { UsageCache, usageBlock, type UsageBlock, type UsageSnapshot } from "./u
 import * as engine from "./engine";
 import { ADMISSION_TIMEOUT_MS, admissionInput, readAdmission } from "./admission";
 import { assertBranchName } from "./branch-name";
-import { UNREADABLE_CHECKOUT, checkoutSnapshot, currentRef, defaultBranch, exportPaths, fastForward, freshWorktreeBase, freshRef, freshRefInfo, git as gitOutput, resolveCommit, removedGitlinks, snapshotDiff, checkoutViolationSince, unsavedWork } from "./git";
+import { UNREADABLE_CHECKOUT, checkOriginBranch, checkoutSnapshot, currentRef, defaultBranch, exportPaths, fastForward, freshWorktreeBase, freshRef, freshRefInfo, git as gitOutput, resolveCommit, removedGitlinks, snapshotDiff, checkoutViolationSince, unsavedWork } from "./git";
 import { workspaceTitle } from "../shared/workspace-name";
 import { createWorktree, diskUsedFraction, dirtyPaths, purgeScratch, linkedSubmodules, listWorktreeDirs, pruneWorktrees, unpushedCommits, removeWorktree, repoOfWorktree, worktreeBranch, worktreePath } from "./worktree";
 import { chooseDefinition, definitionMismatch, externalPlaybooks, isAdoptable, readAtRef, resolveExternalCheckout, resolveForNewRun, shortReason, workspaceWarning, type CheckoutRequest, type PinnedCheckout } from "./fresh";
@@ -82,9 +82,10 @@ import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDecid
 import { fullPromptMaterial, stepPromptDelta, type StepPromptMaterial } from "./step-prompt-delta";
 import { askHumanText, choicesOfGate, describeCondition, isDeferred, isTracked, managerQuestionAnswer, needsReview, waitsForHuman } from "../shared/gates";
 import { PERMISSION_POLICY_BY } from "./engine";
-import { isUnstartedAttempt, stepHost, unstartedAttemptId, type StepHost } from "../shared/types";
+import { isUnstartedAttempt, stepHost, unstartedAttemptId, type BranchCheck, type StepHost } from "../shared/types";
 import { REMOTE_RESULT_RULE, remoteReportReminder, remoteSilenceReminder, remoteStepSystemPrompt } from "./prompts";
-import { finalAssistantText, parseRemoteResult } from "./remote-result";
+import { finalAssistantText, parseRemoteResult, type RemoteResult } from "./remote-result";
+import { branchNameProblem } from "./branch-name";
 import { HostUnreachableError, StepHosts } from "./step-hosts";
 import { oneTimeRule, DENY_MESSAGE, describePermission, describeQuestion, policyText, type PermissionRequestLike } from "./permissions";
 import { renderTemplate, templateRefs } from "../shared/vars";
@@ -6656,13 +6657,15 @@ export class Runtime {
     let problem: string | null = null;
     if (turnEnd === "completed") {
       const result = parseRemoteResult(text);
-      if (!result.ok) problem = result.error;
-      else {
+      problem = result.ok ? await this.remoteResultProblem(runId, stepId, agentId, result) : result.error;
+      // The branch check takes time: a step that moved on meanwhile (canceled, timed out, another model) keeps nothing of this turn.
+      if (!this.remoteAttempt(runId, stepId, agentId)) return;
+      if (result.ok && !problem) {
         try {
           await this.report(agentId, result.report);
         } catch (error) {
           if (!(error instanceof UserError || error instanceof engine.EngineError)) throw error;
-          problem = errorText(error).replace(/\. Fix these and call report_step_result again\.$/, "");
+          problem = errorText(error);
         }
       }
       if (problem) {
@@ -6671,6 +6674,51 @@ export class Runtime {
       }
     }
     await this.onStepTurnEnded(runId, agentId, turnEnd, true, false, problem);
+  }
+
+  /** Everything wrong with a remote result, told at once since the agent is asked only once more; null when it can be recorded. Stores the branch and its check. */
+  private async remoteResultProblem(runId: string, stepId: string, agentId: string, { report, branch }: Extract<RemoteResult, { ok: true }>): Promise<string | null> {
+    const run = this.store.get(runId);
+    const attempt = this.remoteAttempt(runId, stepId, agentId);
+    if (!run || !attempt) return null;
+    const problems: string[] = [];
+    try {
+      engine.recordReport(structuredClone(run), agentId, report, nowIso());
+    } catch (error) {
+      if (!(error instanceof engine.EngineError)) throw error;
+      problems.push(errorText(error).replace(/\. Fix these and call report_step_result again\.$/, ""));
+    }
+    // A failure is not held back by its branch: what is known of it is only stored.
+    const needed = report.outcome !== "failure";
+    const invalid = typeof branch === "string" ? branchNameProblem(branch) : null;
+    if (branch === undefined && needed) problems.push('the `json` block has no "branch": give the branch you pushed, or null if you changed nothing');
+    if (invalid && needed) problems.push(`branch "${branch}" ${invalid}`);
+    if (branch !== undefined && !invalid) {
+      const check = branch === null ? null : await this.checkRemoteBranch(run, attempt.host, agentId, branch);
+      if (check?.result === "missing" && needed) problems.push(`branch "${branch}" is not on \`origin\`: push it, or give the name you pushed`);
+      await this.store.mutate(runId, (current) => {
+        const last = current.steps[stepId]?.attempts.at(-1);
+        if (current.steps[stepId]?.status !== "running" || last?.agentId !== agentId) return;
+        last.branch = branch;
+        if (check) last.branchCheck = check;
+        else delete last.branchCheck;
+        if (check?.result === "unverified") engine.noteEvent(current, "remote_branch_unverified", stepId, `branch "${branch}" of attempt ${last.n} could not be checked: ${check.detail}`, nowIso());
+      });
+    }
+    return problems.length > 0 ? problems.join("; ") : null;
+  }
+
+  /** Looks for the branch on the `origin` of the run's own checkout. The host's workspace only says whether it is the same repository. */
+  private async checkRemoteBranch(run: Run, host: StepHost, agentId: string, branch: string): Promise<BranchCheck> {
+    const hostOrigin = await this.remoteOrigin(host, agentId).catch(() => null);
+    return { ...(await checkOriginBranch(engine.workDir(run), branch, { hostOrigin })), at: nowIso() };
+  }
+
+  private async remoteOrigin(host: StepHost, agentId: string): Promise<string | null> {
+    const api = await this.hosts.api(host);
+    const workspaceId = (await api.agents.ref(agentId).refresh())?.agent.workspaceId;
+    const workspace = workspaceId ? await api.workspaces.ref(workspaceId).refresh() : null;
+    return workspace?.gitRuntime?.remoteUrl ?? workspace?.project?.checkout.remoteUrl ?? null;
   }
 
   private async stepReentryContext(run: Run, config: AgentConfig): Promise<string | undefined> {
@@ -8375,6 +8423,7 @@ export class Runtime {
     await this.enqueue(runId, [
       line,
       !report && remoteProblem ? `It runs on host "${found.attempt.host?.serverId}" and the plugin could not record its result: ${remoteProblem}. Read its conversation with read_agent_conversation.` : "",
+      report && ended.attempt.branchCheck?.result === "unverified" ? `Its branch "${ended.attempt.branch}" could not be checked (${ended.attempt.branchCheck.detail}): make sure it was pushed.` : "",
       violation ? violationLine(violation) : "",
       ...(asked ?? [`Call complete_step for "${ended.stepId}".`]),
       others.length > 0 ? `Still running: ${others.join(", ")}.` : "",

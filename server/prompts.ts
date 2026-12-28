@@ -290,6 +290,7 @@ export function remoteStepSystemPrompt(playbook: Playbook, step: Step, role: Rol
   const example = {
     outcome: step.outcomes[0] ?? "success",
     summary: "What you did and found",
+    branch: "<the pushed branch, or null>",
     outputs: Object.fromEntries(Object.entries(step.outputs).map(([name, def]) => [name, `<${def.type === "enum" ? (def.values ?? []).join(" | ") : def.type}>`])),
   };
   return `${roleInstructions(role, hostCheckout(host))}
@@ -301,8 +302,8 @@ ${rules ? `\n${rules}\n` : ""}
 You are running step "${step.id}" (${role.title}) of the playbook "${playbook.title}", on another machine than the run that
 started you. Your checkout is ${host.cwd}. Nobody on the other side can read your files.
 
-If you changed files, deliver them through git: commit them on a branch, push the branch, and name it in your summary (and
-in the output meant for it, if one is declared below). Work that is not pushed is lost.
+If you changed files, deliver them through git: commit them on a branch, push the branch, and name it in your result. The
+plugin looks for it on \`origin\`. Work that is not pushed is lost.
 
 You do not have the report_step_result tool. When you are done, end your last message with your result in one fenced
 \`json\` block, and nothing after it:
@@ -313,6 +314,7 @@ ${JSON.stringify(example, null, 2)}
 
 - outcome: one of ${step.outcomes.map((outcome) => `"${outcome}"`).join(", ")}${step.outcomes.includes("failure") ? ' (use "failure" if you could not do the work)' : ""}
 - summary: what you did and found, for the next steps
+- branch: the branch you pushed, or null if you changed nothing (its name only, never a URL)
 - outputs: ${describeOutputs(step)}
 Do not create other agents. If you must wait for something (CI, a review, a deploy), wait inside your turn with a bounded
 foreground poll: the end of your turn is read as the end of the step.`;
@@ -323,7 +325,7 @@ export const REMOTE_RESULT_RULE = "When you are done, push your branch if you ch
 
 /** Sent once to a step agent on another host whose turn ended without a result the plugin could record. */
 export function remoteReportReminder(stepId: string, problem: string): string {
-  return `[playbooks] Your turn ended without a usable result for step "${stepId}": ${problem}. If your work is done, answer with the fenced \`json\` block described in your instructions (outcome, summary, outputs) as the end of your message. If you are still waiting for something, keep waiting in this turn with a bounded foreground poll, then answer with the block.`;
+  return `[playbooks] Your turn ended without a usable result for step "${stepId}": ${problem}. If your work is done, answer with the fenced \`json\` block described in your instructions (outcome, summary, branch, outputs) as the end of your message. If you are still waiting for something, keep waiting in this turn with a bounded foreground poll, then answer with the block.`;
 }
 
 /** The silence reminder of a step agent on another host. */

@@ -1,11 +1,12 @@
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
+import { type BranchCheck } from "../shared/types";
 import { assertBranchName, assertNotOption } from "./branch-name";
 
 const run = promisify(execFile);
 
-export async function git(cwd: string, args: string[], options: { timeoutMs?: number } = {}): Promise<string> {
-  const { stdout } = await run("git", ["-C", cwd, ...args], { maxBuffer: 16 * 1024 * 1024, ...(options.timeoutMs ? { timeout: options.timeoutMs } : {}) });
+export async function git(cwd: string, args: string[], options: { timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
+  const { stdout } = await run("git", ["-C", cwd, ...args], { maxBuffer: 16 * 1024 * 1024, ...(options.timeoutMs ? { timeout: options.timeoutMs } : {}), ...(options.env ? { env: options.env } : {}) });
   return stdout;
 }
 
@@ -16,6 +17,62 @@ export async function git(cwd: string, args: string[], options: { timeoutMs?: nu
 export async function fetchBranch(cwd: string, branch: string): Promise<void> {
   assertBranchName(branch);
   await git(cwd, ["fetch", "--quiet", "origin", "--", branch]);
+}
+
+/** Longest the check of a pushed branch may wait for `origin`. */
+export const ORIGIN_BRANCH_TIMEOUT_MS = 30_000;
+
+/** A repository address as `host/path`, without scheme, user information or `.git`, so its SSH and HTTPS forms compare equal; null for a local path. */
+function repositoryName(url: string): string | null {
+  const match = /^[a-z][a-z0-9+.-]*:\/\/(?:[^/]*@)?([^/:]+)(?::\d+)?\/(.+)$/i.exec(url.trim()) ?? /^(?:[^/:@]+@)?([^/:]{2,}):(?!\/\/)(.+)$/.exec(url.trim());
+  return match ? `${match[1]}/${match[2]!.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "")}`.toLowerCase() : null;
+}
+
+/** Whether two remote addresses name the same repository. An SSH host alias is not resolved, so it does not match the real host. */
+export function sameRepository(a: string, b: string): boolean {
+  return a.trim() === b.trim() || (repositoryName(a) !== null && repositoryName(a) === repositoryName(b));
+}
+
+/** The line of a failed git command that says why, without any user name or password a URL in it holds. */
+function gitFailure(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error);
+  const line = text.split("\n").find((candidate) => candidate.trim() && !candidate.startsWith("Command failed"))?.trim() ?? "git failed";
+  return line.replace(/:\/\/[^/\s'"]*@/g, "://").slice(0, 300);
+}
+
+/**
+ * Whether `branch` is on the `origin` of `cwd` right now (ADR 2026-12-28-remote-branch-check). Only that configured remote is contacted.
+ * The name must be a valid branch name and is given as a full ref, so git reads neither an option nor a pattern. Nothing prompts:
+ * missing credentials are an answer (`unverified`), not a wait. `hostOrigin` is the `origin` of the checkout the branch was pushed from.
+ */
+export async function checkOriginBranch(cwd: string, branch: string, options: { hostOrigin?: string | null; timeoutMs?: number } = {}): Promise<Omit<BranchCheck, "at">> {
+  assertBranchName(branch);
+  const timeoutMs = options.timeoutMs ?? ORIGIN_BRANCH_TIMEOUT_MS;
+  let origin: string;
+  try {
+    origin = (await git(cwd, ["remote", "get-url", "origin"], { timeoutMs })).trim();
+  } catch {
+    return { result: "unverified", detail: "the run's checkout has no `origin` to look at" };
+  }
+  if (options.hostOrigin && !sameRepository(origin, options.hostOrigin)) {
+    return { result: "unverified", detail: `the host's checkout is another repository${repositoryName(options.hostOrigin) ? ` (${repositoryName(options.hostOrigin)})` : ""}` };
+  }
+  // An ssh command the user chose is kept. Otherwise ssh must not ask for a passphrase or a host key.
+  const ownSsh = process.env.GIT_SSH_COMMAND || process.env.GIT_SSH || (await git(cwd, ["config", "--get", "core.sshCommand"], { timeoutMs }).catch(() => "")).trim();
+  const env = {
+    ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", SSH_ASKPASS_REQUIRE: "never", GCM_INTERACTIVE: "never",
+    ...(ownSsh ? {} : { GIT_SSH_COMMAND: "ssh -oBatchMode=yes" }),
+  };
+  const ref = `refs/heads/${branch}`;
+  try {
+    const listed = await git(cwd, ["-c", "core.askPass=", "ls-remote", "--heads", "--", "origin", ref], { timeoutMs, env });
+    // ls-remote also lists refs that only end with this one: the whole name must match.
+    const commit = listed.split("\n").map((line) => line.split("\t")).find(([, name]) => name === ref)?.[0];
+    return commit ? { result: "found", commit } : { result: "missing" };
+  } catch (error) {
+    const killed = (error as { killed?: boolean } | null)?.killed === true;
+    return { result: "unverified", detail: killed ? `no answer within ${Math.round(timeoutMs / 1000)} s` : gitFailure(error) };
+  }
 }
 
 /** The commit `ref` (a branch, `origin/<branch>`, a sha) resolves to in `cwd`; throws when it does not, or starts with `-`. */

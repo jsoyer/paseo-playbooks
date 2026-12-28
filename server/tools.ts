@@ -169,6 +169,11 @@ function attemptModels(attempts: Run["steps"][string]["attempts"]) {
 
 type StepAttempt = Run["steps"][string]["attempts"][number];
 
+/** The branch a step on another host says it pushed, always with what the plugin found of it. */
+function branchView(attempt: StepAttempt | undefined) {
+  return attempt?.branch === undefined ? {} : { branch: attempt.branch, ...(attempt.branchCheck ? { branchCheck: attempt.branchCheck } : {}) };
+}
+
 /** One attempt's start, end and duration (ISO and ms); `live` while it still runs (the duration is then the time so far). Reuses shared/slow's elapsedMs. */
 function attemptTimes(attempt: StepAttempt, now: number): { startedAt?: string; endedAt?: string; live?: true; durationMs?: number; waitedMs?: number } {
   const startedAt = attempt.startedAt || null;
@@ -261,6 +266,7 @@ export function runCompact(run: Run, only?: string[], slow: Record<string, SlowI
             attempts: state.attempts.length,
             ...stepTimes(state, false, now),
             ...(attempt?.target ? { model: attempt.target } : {}),
+            ...branchView(attempt),
             turnEnd: attempt?.turnEnd ?? null,
             ...(slow[id] ? { slow: slowEntry(run, id, slow[id]!) } : {}),
             summary: clip(state.summary ?? attempt?.report?.summary ?? null),
@@ -321,6 +327,7 @@ export function runFull(run: Run, only?: string[], slow: Record<string, SlowInfo
             ...stepTimes(state, true, now),
             agentId: attempt && !isAgentlessAttempt(attempt.agentId) ? attempt.agentId : null,
             ...(attempt?.host ? { host: attempt.host } : {}),
+            ...branchView(attempt),
             ...(step.kind === "agent" ? { models: attemptModels(state.attempts), ...(state.nextModel ? { nextModel: state.nextModel } : {}) } : {}),
             ...(step.autoComplete?.length ? { autoComplete: step.autoComplete } : {}),
       ...(step.kind === "handoff" ? { handoff: step.handoff, job: attempt?.job ?? null } : {}),

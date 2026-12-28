@@ -21,12 +21,18 @@ describe("finalAssistantText", () => {
 describe("parseRemoteResult", () => {
   it("reads the last json block, with fences and other blocks inside and before it", () => {
     const text = `Example:\n${block({ outcome: "failure" })}\n\`\`\`sh\nls\n\`\`\`\nDone.\n${block({ outcome: "success", summary: "see ```json\n{}\n``` above", outputs: { pr: "1", n: 2 } })}\n`;
-    expect(parseRemoteResult(text)).toEqual({ ok: true, report: { outcome: "success", summary: "see ```json\n{}\n``` above", outputs: { pr: "1", n: 2 } } });
+    expect(parseRemoteResult(text)).toEqual({ ok: true, report: { outcome: "success", summary: "see ```json\n{}\n``` above", outputs: { pr: "1", n: 2 } }, branch: undefined });
   });
 
   it("falls back on the message for a missing summary, and on no outputs", () => {
-    expect(parseRemoteResult(`Pushed feat/x.\n${block({ outcome: "success" })}`)).toEqual({ ok: true, report: { outcome: "success", summary: "Pushed feat/x.", outputs: {} } });
+    expect(parseRemoteResult(`Pushed feat/x.\n${block({ outcome: "success" })}`)).toEqual({ ok: true, report: { outcome: "success", summary: "Pushed feat/x.", outputs: {} }, branch: undefined });
     expect(parseRemoteResult(block({ outcome: "success" }))).toMatchObject({ report: { summary: "success" } });
+  });
+
+  it("reads the branch: a name, null, or nothing said", () => {
+    expect(parseRemoteResult(block({ outcome: "success", branch: "feat/x" }))).toMatchObject({ ok: true, branch: "feat/x" });
+    expect(parseRemoteResult(block({ outcome: "success", branch: null }))).toMatchObject({ ok: true, branch: null });
+    expect(parseRemoteResult(block({ outcome: "success", branch: 3 }))).toEqual({ ok: false, error: expect.stringMatching(/branch/) });
   });
 
   it("says what is wrong", () => {

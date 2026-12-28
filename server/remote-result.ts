@@ -5,9 +5,10 @@ const RemoteResultSchema = z.object({
   outcome: z.string().min(1),
   summary: z.string().optional(),
   outputs: z.record(z.string(), z.unknown()).default({}),
+  branch: z.string().max(255).nullable().optional(),
 });
 
-export type RemoteResult = { ok: true; report: { outcome: string; summary: string; outputs: Record<string, unknown> } } | { ok: false; error: string };
+export type RemoteResult = { ok: true; report: { outcome: string; summary: string; outputs: Record<string, unknown> }; /** The pushed branch, null when nothing changed, undefined when the block does not say. */ branch: string | null | undefined } | { ok: false; error: string };
 
 /** Fences at the start of a line: a JSON string cannot hold a raw line break, so a fence quoted in one never ends the block. */
 const JSON_BLOCK = /^ {0,3}```json[ \t]*\r?\n([\s\S]*?)^ {0,3}```[ \t]*$/gm;
@@ -43,5 +44,5 @@ export function parseRemoteResult(text: string | null): RemoteResult {
   if (!parsed.success) return { ok: false, error: `the \`json\` block is not a step result (${parsed.error.issues.map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`).join("; ")})` };
   const { outcome, outputs } = parsed.data;
   const summary = parsed.data.summary?.trim() || text.replace(JSON_BLOCK, "").trim().slice(0, SUMMARY_MAX) || outcome;
-  return { ok: true, report: { outcome, summary, outputs } };
+  return { ok: true, report: { outcome, summary, outputs }, branch: parsed.data.branch };
 }
