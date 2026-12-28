@@ -3,10 +3,26 @@ import { openPermissionGate } from "./engine";
 import { block, history, playbook, type PermissionRequest, RESULT, setup } from "../test/step-host-fixture";
 
 const bash = (id: string, command = "make test"): PermissionRequest => ({ id, name: "Bash", kind: "tool", input: { command } });
+/** The one request shape `allow` rules can match: a Copilot ACP shell command. */
+function copilotRequest(id: string): PermissionRequest {
+  const options = [
+    { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+    { optionId: "reject_once", kind: "reject_once", name: "Deny" },
+  ];
+  const toolCall = { toolCallId: "shell", title: "Execute shell command", kind: "execute", status: "pending", rawInput: { command: "git status", commands: ["git"] } };
+  return {
+    id, provider: "copilot", name: "execute", kind: "tool", detail: { type: "shell", command: "git status" },
+    actions: options.map(({ optionId, name }) => ({ id: optionId, label: name, behavior: optionId.startsWith("allow") ? "allow" : "deny" })),
+    metadata: { toolCallId: "shell", rawRequest: { sessionId: "session", toolCall, options }, options },
+  } as PermissionRequest;
+}
 const PENDING = (run: { gates: Array<{ status: string }> }) => run.gates.filter((gate) => gate.status === "pending");
 
-async function started(policy?: string) {
-  const ctx = await setup({ source: playbook(policy ? { head: `permissions: { on_request: ${policy} }` } : {}) });
+/** `policy`: what `permissions.remote.on_request` says; without it, the playbook sets no permissions. */
+const started = (policy?: string) => startedWith(policy ? `{ remote: { on_request: ${policy} } }` : "");
+
+async function startedWith(permissions: string) {
+  const ctx = await setup({ source: playbook(permissions ? { head: `permissions: ${permissions}` } : {}) });
   await ctx.runtime.startStep("m", "run_x", "work", "");
   await vi.waitFor(() => expect(ctx.remote.agents.get("remote-1")!.finish).toHaveLength(1));
   const run = () => ctx.store.get("run_x")!;
@@ -19,13 +35,13 @@ async function started(policy?: string) {
 }
 
 describe("a remote step agent's permission request", () => {
-  it("is allowed on its host by default, once, and logged", async () => {
-    const { store, remote, local, settled } = await started();
+  it("is allowed on its host by an explicit authorize, once, and logged", async () => {
+    const { store, remote, local, settled } = await started("authorize");
     remote.ask("remote-1", bash("r1"));
     await vi.waitFor(() => expect(history(store, "permission_authorized")).toHaveLength(1));
     expect(remote.answers).toEqual([{ agentId: "remote-1", requestId: "r1", behavior: "allow" }]);
     expect(local.answers).toEqual([]);
-    expect(history(store, "permission_authorized")[0]).toMatch(/make test: allowed by plugin policy/);
+    expect(history(store, "permission_authorized")[0]).toMatch(/make test: allowed by plugin policy \(permissions\.remote\.on_request: authorize\)/);
     expect(history(store, "remote_permission")).toEqual([]);
     remote.end("remote-1", block(RESULT));
     await settled("reported");
@@ -98,7 +114,7 @@ describe("a remote step agent's permission request", () => {
   });
 
   it("does not record the policy's answer either until the host confirms it, and tries again", async () => {
-    const { store, remote } = await started();
+    const { store, remote } = await started("authorize");
     remote.state.dropAnswers = true;
     remote.ask("remote-1", bash("r1"));
     await vi.waitFor(() => expect(remote.answers.length).toBeGreaterThan(0));
@@ -110,7 +126,7 @@ describe("a remote step agent's permission request", () => {
   });
 
   it("is handled after a restart when it was raised while the plugin was away", async () => {
-    const { runtime, open, remote, store } = await started();
+    const { runtime, open, remote, store } = await started("authorize");
     await runtime.dispose();
     remote.ask("remote-1", bash("r1"));
     await open();
@@ -256,7 +272,7 @@ describe("what may change while a remote gate is being answered", () => {
   });
 
   it("does not answer by policy for a run canceled while the host is read", async () => {
-    const { runtime, store, remote } = await started();
+    const { runtime, store, remote } = await started("authorize");
     let reads = 0;
     remote.state.ignoreStops = true;
     remote.state.onRefresh = async () => {
@@ -268,5 +284,86 @@ describe("what may change while a remote gate is being answered", () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(remote.answers).toEqual([]);
     expect(history(store, "permission_authorized")).toEqual([]);
+  });
+});
+
+describe("permissions.remote", () => {
+  const RULES = "allow: [{ provider: copilot, tool: execute, command: git status }]";
+  const answered = async (store: Awaited<ReturnType<typeof started>>["store"], type: string) => {
+    await vi.waitFor(() => expect(history(store, type)).toHaveLength(1));
+    return history(store, type)[0]!;
+  };
+
+  it.each([
+    ["no permissions block", ""],
+    ["a local authorize", "{ on_request: authorize }"],
+    ["a local escalate", "{ on_request: escalate }"],
+  ])("asks a human by default (%s)", async (_name, permissions) => {
+    const { store, remote, gate } = await startedWith(permissions);
+    remote.ask("remote-1", bash("r1"));
+    expect(await gate()).toMatchObject({ kind: "permission", permission: { requestId: "r1" } });
+    expect(await answered(store, "permission_escalated")).toMatch(/permissions\.remote\.on_request: escalate, the default/);
+    expect(remote.answers).toEqual([]);
+  });
+
+  it("denies by default when the local policy denies, and says which setting did", async () => {
+    const { store, remote } = await startedWith("{ on_request: deny }");
+    remote.ask("remote-1", bash("r1"));
+    expect(await answered(store, "permission_denied")).toMatch(/permissions\.remote\.on_request: deny, the default/);
+    expect(remote.answers).toEqual([{ agentId: "remote-1", requestId: "r1", behavior: "deny", message: expect.stringMatching(/permissions\.remote\.on_request: deny/) }]);
+  });
+
+  it("goes over a local deny when it is written", async () => {
+    const { store, remote } = await startedWith("{ on_request: deny, remote: { on_request: authorize } }");
+    remote.ask("remote-1", bash("r1"));
+    expect(await answered(store, "permission_authorized")).toMatch(/\(permissions\.remote\.on_request: authorize\)$/);
+  });
+
+  it("never applies the local allow rules to a remote agent", async () => {
+    const { remote, gate } = await startedWith(`{ on_request: escalate, ${RULES} }`);
+    remote.ask("remote-1", copilotRequest("r1"));
+    await gate();
+    expect(remote.answers).toEqual([]);
+  });
+
+  it("applies its own allow rules, whatever the local policy", async () => {
+    const { store, remote, run } = await startedWith(`{ on_request: deny, remote: { on_request: escalate, ${RULES} } }`);
+    remote.ask("remote-1", copilotRequest("r1"));
+    expect(await answered(store, "permission_authorized")).toMatch(/allowed once by permissions\.remote\.allow rule 1/);
+    expect(remote.answers).toEqual([{ agentId: "remote-1", requestId: "r1", behavior: "allow", selectedActionId: "allow_once" }]);
+    expect(run().gates).toEqual([]);
+  });
+
+  it("does not touch the agents of this daemon", async () => {
+    const { runtime, store, local, remote } = await startedWith("{ on_request: authorize, remote: { on_request: deny } }");
+    await runtime.onPermissionRequested({ id: "m", parentAgentId: null }, bash("r1"));
+    expect(local.answers).toEqual([{ agentId: "m", requestId: "r1", behavior: "allow" }]);
+    expect(remote.answers).toEqual([]);
+    expect(await answered(store, "permission_authorized")).toMatch(/allowed by plugin policy \(permissions\.on_request\) \(permissions\.on_request: authorize\)$/);
+  });
+
+  it("covers a subagent of a hosted step agent that this daemon sees", async () => {
+    const { runtime, local, gate } = await started();
+    await runtime.onPermissionRequested({ id: "kid", parentAgentId: "remote-1" }, bash("r1"));
+    expect(await gate()).toMatchObject({ stepId: "work", permission: { agentId: "kid" } });
+    expect(local.answers).toEqual([]);
+  });
+
+  it("gives a run saved before the setting the safe default", async () => {
+    const { runtime, remote, reopen } = await started();
+    await runtime.dispose();
+    // As an older version wrote it: a permissions object that knows nothing of `remote`, or none at all.
+    for (const permissions of [{ onRequest: "authorize" }, undefined]) {
+      const again = await reopen((run) => {
+        if (permissions) run.playbook.permissions = permissions;
+        else delete run.playbook.permissions;
+      });
+      expect(again.store.get("run_x")!.playbook.permissions).toEqual({ onRequest: "authorize" });
+      const id = permissions ? "r1" : "r2";
+      remote.ask("remote-1", bash(id));
+      await vi.waitFor(() => expect(PENDING(again.store.get("run_x")!).at(-1)).toMatchObject({ permission: { requestId: id } }));
+      expect(remote.answers).toEqual([]);
+      await again.runtime.dispose();
+    }
   });
 });

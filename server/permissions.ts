@@ -1,6 +1,7 @@
 import { z } from "zod";
-import type { PermissionPolicy, PermissionRule } from "../shared/types";
+import { DEFAULT_PERMISSION_POLICY, type PermissionPolicy, type PermissionRule, type PlaybookPermissions } from "../shared/types";
 import { GATE_SUMMARY_MAX } from "../shared/gates";
+import { PERMISSION_POLICY_BY } from "./engine";
 
 /** The part of an agent's permission request the plugin reads. */
 export interface PermissionRequestLike {
@@ -37,13 +38,38 @@ export function describePermission(request: PermissionRequestLike, who: string):
   };
 }
 
-/** What a denied agent reads. */
-export const DENY_MESSAGE =
-  "The plugin refused this request (permissions.on_request: deny). Do not retry it as it is: pick another way, with simple separate commands (no `cd && sed -i && rm -rf` chains, no `rm -rf` globs) and the file tools for edits.";
-
-export function policyText(policy: PermissionPolicy): string {
-  return `permissions.on_request: ${policy}`;
+/** The policy one request falls under, with the names the history and the agent read it by. */
+export interface AppliedPolicy {
+  policy: PermissionPolicy;
+  allow: PermissionRule[] | undefined;
+  /** The setting and its value: `permissions.on_request: deny`. */
+  text: string;
+  /** Who answered, as the history says it. */
+  by: string;
+  /** The list a matching exception comes from. */
+  rules: string;
 }
+
+/**
+ * The policy for a request, by where its agent runs. An agent on another host only follows `permissions.remote` (ADR
+ * 2026-12-28-remote-permission-policy): never the local exceptions, and never `authorize` unless `remote` says so. The default is
+ * worked out here, so a run saved before `remote` existed gets it.
+ */
+export function appliedPolicy(permissions: PlaybookPermissions | undefined, remote: boolean): AppliedPolicy {
+  const local = permissions?.onRequest ?? DEFAULT_PERMISSION_POLICY;
+  if (!remote) {
+    const text = `permissions.on_request: ${local}`;
+    return { policy: local, allow: permissions?.allow, text, by: `${PERMISSION_POLICY_BY} (${text})`, rules: "permissions.allow" };
+  }
+  const written = permissions?.remote?.onRequest;
+  const policy = written ?? (local === "deny" ? "deny" : "escalate");
+  const text = `permissions.remote.on_request: ${policy}${written ? "" : ", the default"}`;
+  return { policy, allow: permissions?.remote?.allow, text, by: `plugin policy (${text})`, rules: "permissions.remote.allow" };
+}
+
+/** What a denied agent reads. */
+export const denyMessage = (setting: string) =>
+  `The plugin refused this request (${setting}). Do not retry it as it is: pick another way, with simple separate commands (no \`cd && sed -i && rm -rf\` chains, no \`rm -rf\` globs) and the file tools for edits.`;
 
 /** What the plugin reads of an AskUserQuestion-style request: its questions, each with its options. */
 function questionsOf(request: PermissionRequestLike): Array<{ text: string; options: Array<{ label: string; description: string }>; multi: boolean }> {

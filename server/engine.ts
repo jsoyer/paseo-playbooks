@@ -2675,6 +2675,8 @@ export function applyAdmission(pipeline: Run, stageId: string, sent: string[], r
 
 /** What the plugin writes as `decidedBy` when its own policy closes a permission gate. */
 export const PERMISSION_POLICY_BY = "plugin policy (permissions.on_request)";
+/** The same for the gate of an agent on another host. */
+export const REMOTE_PERMISSION_POLICY_BY = "plugin policy (permissions.remote.on_request)";
 
 /**
  * Opens a `permission` gate for an agent's tool permission request (`permissions.on_request: escalate`): a human gate like
@@ -2771,13 +2773,13 @@ function decideManagerQuestion(run: Run, gate: Gate, decision: GateDecision, fx:
 }
 
 /** The request is gone (answered elsewhere, the agent was canceled or reloaded): its pending gate closes, decided by nobody. */
-export function dismissPermissionGates(run: Run, agentId: string, requestId: string | null, why: string, now: string): Gate[] {
+export function dismissPermissionGates(run: Run, agentId: string, requestId: string | null, why: string, now: string, by = PERMISSION_POLICY_BY): Gate[] {
   const closed: Gate[] = [];
   for (const gate of run.gates) {
     if ((gate.kind !== "permission" && gate.kind !== "manager_question") || gate.status !== "pending" || gate.permission?.agentId !== agentId || (requestId !== null && gate.permission.requestId !== requestId)) continue;
     gate.status = "dismissed";
     gate.comment = why;
-    gate.decidedBy = PERMISSION_POLICY_BY;
+    gate.decidedBy = by;
     gate.decidedVia = null;
     gate.decidedAt = now;
     log(run, now, "gate_decided", gate.stepId, `${gate.id}: dismissed (${why})`);

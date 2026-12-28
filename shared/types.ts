@@ -38,6 +38,14 @@ export const PermissionPolicySchema = z.enum(["authorize", "escalate", "deny"]);
 export type PermissionPolicy = z.infer<typeof PermissionPolicySchema>;
 export const DEFAULT_PERMISSION_POLICY: PermissionPolicy = "authorize";
 
+/** `permissions` as loaded. `remote` is for the agents of a step with a `host`, and holds only what is written: `appliedPolicy` works out the rest. */
+export const PlaybookPermissionsSchema = z.object({
+  onRequest: PermissionPolicySchema,
+  allow: z.array(PermissionRuleSchema).optional(),
+  remote: z.object({ onRequest: PermissionPolicySchema.optional(), allow: z.array(PermissionRuleSchema).optional() }).optional(),
+});
+export type PlaybookPermissions = z.infer<typeof PlaybookPermissionsSchema>;
+
 const NO_TEMPLATE = "must be a literal value: a template is not accepted here";
 
 /** Another connected Paseo host an agent runs on (ADR 2026-12-28-step-host). */
@@ -674,7 +682,7 @@ export const PlaybookSchema = z.object({
   /** The percentage of a usage window at which a target is skipped (`providers.usage.threshold`). */
   usageThreshold: z.number().default(100),
   /** What the plugin does with a tool permission request of an agent of the run (`permissions.on_request`). */
-  permissions: z.object({ onRequest: PermissionPolicySchema, allow: z.array(PermissionRuleSchema).optional() }).default({ onRequest: "authorize" }),
+  permissions: PlaybookPermissionsSchema.default({ onRequest: "authorize" }),
   /** Whether the plugin archives the workspace it created for a run once the run ends; `title` is the template of its title (`workspace.title`), null for the default. */
   workspace: z
     .object({ archive: z.enum(["never", "on_end"]), keepFailed: z.boolean(), archiveWithRun: z.boolean().default(false), archiveAfterMs: z.number().nullable().default(null), title: z.string().nullable().default(null), base: z.string().optional(), metadata: z.record(z.string(), z.json()).default({}) })

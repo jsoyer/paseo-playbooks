@@ -19,6 +19,7 @@ import type {
   InputWiring,
   Playbook,
   PlaybookEntry,
+  PlaybookPermissions,
   ProfileInfo,
   Role,
   Step,
@@ -567,17 +568,34 @@ function archiveAfterMs(raw: string | undefined): number | null {
 }
 
 /** What happens when an agent of a run raises a tool permission request. Same shape in a playbook and in `defaults/main.yaml`. */
-const RawPermissionsSchema = z
+const RawPermissionFieldsSchema = z
   .object({
     /** `authorize` (default): the plugin allows it on the human's behalf (a run agent in Bypass mode would have been authorized). `escalate`: a gate asks the human. `deny`: the agent is told to pick another way. */
     on_request: z.enum(["authorize", "escalate", "deny"]).optional(),
     /** Exact one-time exceptions. A local block replaces inherited exceptions. */
     allow: z.array(PermissionRuleSchema).optional(),
   })
-  .strict()
-  .refine((p) => p.allow === undefined || p.on_request === "escalate", {
+  .strict();
+const allowNeedsEscalate = (block: { on_request?: string; allow?: unknown }) => block.allow === undefined || block.on_request === "escalate";
+const RawPermissionsSchema = RawPermissionFieldsSchema
+  .extend({
+    /** The same fields for the agents of a step with a `host`. Unset `on_request`: `escalate`, or `deny` when the local policy is `deny`. */
+    remote: RawPermissionFieldsSchema.refine(allowNeedsEscalate, {
+      path: ["allow"], message: "permissions.remote.allow requires explicit on_request: escalate in the same block",
+    }).optional(),
+  })
+  .refine(allowNeedsEscalate, {
     path: ["allow"], message: "permissions.allow requires explicit on_request: escalate in the same block",
   });
+type RawPermissions = z.infer<typeof RawPermissionsSchema>;
+
+/** `permissions.remote`, the playbook's over the defaults' as the outer block resolves: `on_request` by itself, `allow` whole from the nearest `remote` block. */
+function resolveRemotePermissions(own: RawPermissions | undefined, inherited: RawPermissions | undefined): Pick<PlaybookPermissions, "remote"> {
+  const nearest = own?.remote ?? inherited?.remote;
+  if (!nearest) return {};
+  const onRequest = own?.remote?.on_request ?? inherited?.remote?.on_request;
+  return { remote: { ...(onRequest ? { onRequest } : {}), ...(nearest.allow ? { allow: nearest.allow } : {}) } };
+}
 
 /** A git branch name (`isolation.base`, `singleton.branch`): valid per `git check-ref-format --branch`, never starting with `-` (git would read it as an option). */
 const RawBranchNameSchema = z.string().min(1).superRefine((value, ctx) => {
@@ -3023,6 +3041,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     permissions: {
       onRequest: pb.permissions?.on_request ?? defaults.permissions?.on_request ?? DEFAULT_PERMISSION_POLICY,
       allow: (pb.permissions ?? defaults.permissions)?.allow,
+      ...resolveRemotePermissions(pb.permissions, defaults.permissions),
     },
     blocks: blockInfo,
     groups: groupInfo,

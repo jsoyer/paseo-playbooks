@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -193,14 +193,24 @@ export async function setup(options: { source?: string; autoStart?: boolean; rea
     };
   });
   const paseo = { ...local.api, hosts: { client, list: listHosts } };
-  const open = async () => {
-    const runtime = new Runtime(store, { autoStartAgents: options.autoStart ?? false, remoteRetryMs: 1, pollMs: 60_000 });
+  const open = async (runs = store) => {
+    const runtime = new Runtime(runs, { autoStartAgents: options.autoStart ?? false, remoteRetryMs: 1, pollMs: 60_000 });
     runtimes.push(runtime);
     await runtime.attach(paseo as never);
     return runtime;
   };
+  /** Loads the run file again after `edit`, as a plugin that starts on a file another version wrote. */
+  const reopen = async (edit: (saved: { playbook: { permissions?: unknown } }) => void) => {
+    const file = path.join(dir, "runs", "run_x.json");
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    edit(saved);
+    await writeFile(file, JSON.stringify(saved));
+    const next = new RunStore(path.join(dir, "runs"));
+    await next.init();
+    return { store: next, runtime: await open(next) };
+  };
   const step = () => store.get("run_x")!.steps.work!;
   const settled = (status: string) => vi.waitFor(() => expect(step().status).toBe(status));
-  return { store, origin, push, local, remote, client, listHosts, open, runtime: await open(), step, settled };
+  return { store, origin, push, local, remote, client, listHosts, open, reopen, runtime: await open(), step, settled };
 }
 export const history = (store: RunStore, type: string) => store.get("run_x")!.history.filter((event) => event.type === type).map((event) => event.detail);

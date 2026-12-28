@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. Which policy applies is superseded by `2026-12-28-remote-permission-policy.md`; the rest stands.
 
 Extends `2026-12-28-step-host.md`.
 
@@ -15,8 +15,8 @@ whether the host received it.
 ## Decision
 
 - While the plugin waits for a remote turn and the agent stops for a permission, it reads the agent's
-  `pendingPermissions` on its host and gives each request to the same code as a local one. `permissions.on_request`, the
-  `allow` rules and `permission` gates apply unchanged, and the answer goes to the agent's host.
+  `pendingPermissions` on its host and gives each request to the same code as a local one: a policy, its `allow` rules and
+  `permission` gates (which policy: `2026-12-28-remote-permission-policy.md`). The answer goes to the agent's host.
 - An answer counts once the host no longer lists the request. Until then nothing is recorded as answered.
 - A gate of a remote agent is answered on the host first and decided in the run after. If the host does not confirm, the
   caller gets an error, the history says so (`permission_unanswered`) and the gate stays open. A local gate keeps its
@@ -34,8 +34,7 @@ whether the host received it.
 
 ## Consequences
 
-- With the default policy (`authorize`), the plugin allows tool requests on another machine for the human, as it does
-  locally. Use `escalate` or `deny` where that host needs more care.
+- Without a `permissions.remote` block, a remote request goes to a human (`2026-12-28-remote-permission-policy.md`).
 - Requests of a remote agent's own subagents are not seen: only the step agent's turn is followed. Step agents are told
   not to create agents.
 - If the plugin stops between the host's confirmation and the record, the gate closes as "the request no longer exists":

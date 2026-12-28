@@ -175,3 +175,47 @@ describe("editing steps that may overlap", () => {
     expect(await errorsOf(two(a, b, "    needs: [a]\n"), tiers)).toBe("");
   });
 });
+
+describe("permissions.remote", () => {
+  const RULE = "{ provider: copilot, tool: execute, command: git status }";
+  const OTHER = "{ provider: copilot, tool: execute, command: git diff }";
+  const rule = (command: string) => ({ provider: "copilot", tool: "execute", command });
+  const permissions = async (own: string, defaults = "") => {
+    const entry = await load(one("{ name: implementer }", own ? `permissions: ${own}\n` : ""), defaults ? `permissions: ${defaults}\n` : "");
+    expect(entry.errors).toEqual([]);
+    return entry.playbook!.permissions;
+  };
+
+  it("is accepted in a playbook and in the defaults, beside the local policy", async () => {
+    const block = `{ on_request: authorize, remote: { on_request: escalate, allow: [${RULE}] } }`;
+    const loaded = { onRequest: "authorize", remote: { onRequest: "escalate", allow: [rule("git status")] } };
+    expect(await permissions(block)).toEqual(loaded);
+    expect(await permissions("", block)).toEqual(loaded);
+  });
+
+  it("is left out when it is not written, so the default is worked out for each request", async () => {
+    expect(await permissions("")).toStrictEqual({ onRequest: "authorize", allow: undefined });
+    expect(await permissions("{ on_request: deny }")).not.toHaveProperty("remote");
+  });
+
+  it.each([
+    ["allow without on_request", `{ remote: { allow: [${RULE}] } }`, /permissions\.remote\.allow: permissions\.remote\.allow requires explicit on_request: escalate in the same block/],
+    ["allow with authorize", `{ remote: { on_request: authorize, allow: [${RULE}] } }`, /requires explicit on_request: escalate/],
+    ["allow with escalate only in the outer block", `{ on_request: escalate, remote: { allow: [${RULE}] } }`, /permissions\.remote\.allow requires/],
+    ["an unknown value", "{ remote: { on_request: always } }", /permissions\.remote\.on_request/],
+    ["an unknown key", "{ remote: { on_requests: deny } }", /permissions\.remote.*on_requests/],
+    ["a nested remote", "{ remote: { remote: { on_request: deny } } }", /permissions\.remote.*remote/],
+  ])("refuses %s, in a playbook and in the defaults", async (_name, block, message) => {
+    expect(await errorsOf(one("{ name: implementer }", `permissions: ${block}\n`), "")).toMatch(message);
+    expect(await errorsOf(one("{ name: implementer }"), `permissions: ${block}\n`)).toMatch(message);
+  });
+
+  it("resolves field by field over the defaults; a playbook's own remote block replaces the inherited exceptions", async () => {
+    const defaults = `{ on_request: deny, remote: { on_request: escalate, allow: [${RULE}] } }`;
+    const inherited = { onRequest: "escalate", allow: [rule("git status")] };
+    expect(await permissions("{ on_request: authorize }", defaults)).toEqual({ onRequest: "authorize", remote: inherited });
+    expect(await permissions("{ remote: { on_request: authorize } }", defaults)).toEqual({ onRequest: "deny", remote: { onRequest: "authorize" } });
+    expect(await permissions(`{ remote: { on_request: escalate, allow: [${OTHER}] } }`, defaults)).toEqual({ onRequest: "deny", remote: { onRequest: "escalate", allow: [rule("git diff")] } });
+    expect(await permissions("{ remote: {} }", defaults)).toEqual({ onRequest: "deny", remote: { onRequest: "escalate" } });
+  });
+});

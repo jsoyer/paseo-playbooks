@@ -21,7 +21,7 @@ import type { AdmissionStatus, RunPriorityView, ScriptOutput, UsageReading } fro
 import type { DismissedFinding, GateWaitCondition } from "../shared/types";
 import { dismissRefusal, findingSignature, normalizeFindingFile, normalizeFindingText, normalizePr } from "./findings";
 import type { AgentSettings, AgentTarget, Attempt, DependencyBlocker, FanoutChild as FanoutChildState, PoolPass as PoolPassState, Gate, Job, Playbook, ProviderFallback, Run, RunDefinition, RunWorktree, Step, VarValue, WardenFinding } from "../shared/types";
-import { addUsage, DependencyBlockerSchema, ScriptProgressSchema, type ScriptProgress, isUnavailableHold, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_PERMISSION_POLICY, runDependencyWait, workspaceKeptUntil } from "../shared/types";
+import { addUsage, DependencyBlockerSchema, ScriptProgressSchema, type ScriptProgress, isUnavailableHold, DEFAULT_EXHAUSTED_FOR_MS, runDependencyWait, workspaceKeptUntil } from "../shared/types";
 import { attemptWaitedMs, closeAttemptWait } from "../shared/wait";
 import { UsageLedger } from "./usage-ledger";
 import { type UsageRow, UsageLogWriter, USAGE_DIR } from "./usage-log";
@@ -81,13 +81,12 @@ import { gateListing, listAttention, type GateFilter } from "./overseer";
 import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDeciderPrompt, gateDeciderSystemPrompt, gateDecisionReminder, managerAfterRestart, managerKickoff, managerTakeover, managerWaitingNudge, MANAGER_WAKEUP_ROLE, reportReminder, resumeAfterRestart, silenceReminder, singletonKickoff, stepSystemPrompt, withPreamble, worktreePreamble } from "./prompts";
 import { fullPromptMaterial, stepPromptDelta, type StepPromptMaterial } from "./step-prompt-delta";
 import { askHumanText, choicesOfGate, describeCondition, isDeferred, isTracked, managerQuestionAnswer, needsReview, waitsForHuman } from "../shared/gates";
-import { PERMISSION_POLICY_BY } from "./engine";
 import { isUnstartedAttempt, stepHost, unstartedAttemptId, type BranchCheck, type StepHost } from "../shared/types";
 import { REMOTE_RESULT_RULE, remoteReportReminder, remoteSilenceReminder, remoteStepSystemPrompt } from "./prompts";
 import { finalAssistantText, parseRemoteResult, type RemoteResult } from "./remote-result";
 import { branchNameProblem } from "./branch-name";
 import { HostUnreachableError, StepHosts } from "./step-hosts";
-import { oneTimeRule, DENY_MESSAGE, describePermission, describeQuestion, policyText, type PermissionRequestLike } from "./permissions";
+import { appliedPolicy, denyMessage, oneTimeRule, describePermission, describeQuestion, type PermissionRequestLike } from "./permissions";
 import { renderTemplate, templateRefs } from "../shared/vars";
 import { Backoff, describeRemovalError } from "./backoff";
 import { StaleSessions } from "./stale-sessions";
@@ -1389,7 +1388,7 @@ export class Runtime {
   private readonly sweepingRemote = new Set<string>();
 
   /** The run an agent belongs to and where to put its request: its step, or "manager". Subagents count through their parents. */
-  private async permissionOwner(agent: { id: string; parentAgentId: string | null }): Promise<{ run: Run; stepId: string; who: string } | null> {
+  private async permissionOwner(agent: { id: string; parentAgentId: string | null }): Promise<{ run: Run; stepId: string; who: string; remote: boolean } | null> {
     let current: { id: string; parentAgentId: string | null } | null = agent;
     for (let depth = 0; current && depth < 10; depth++) {
       const own = this.ownedPlace(current.id);
@@ -1403,22 +1402,22 @@ export class Runtime {
   }
 
   /** The active run that owns this agent directly (manager, step, gate decider or gate chat), and the step it sits on. */
-  private ownedPlace(agentId: string): { run: Run; stepId: string; who: string } | null {
+  private ownedPlace(agentId: string): { run: Run; stepId: string; who: string; /** Owned by an attempt on another host. */ remote: boolean } | null {
     const step = this.stepRunOf(agentId);
-    if (step && isActive(step.run)) return { run: step.run, stepId: step.stepId, who: `step agent of "${step.stepId}"` };
+    if (step && isActive(step.run)) return { run: step.run, stepId: step.stepId, who: `step agent of "${step.stepId}"`, remote: engine.currentAttempt(step.run, step.stepId)?.host !== undefined };
     const manager = this.activeRunOfManager(agentId);
-    if (manager) return { run: manager, stepId: "manager", who: "Playbook Manager" };
+    if (manager) return { run: manager, stepId: "manager", who: "Playbook Manager", remote: false };
     for (const run of this.store.list()) {
       if (!isActive(run)) continue;
       const gate = run.gates.find((candidate) => candidate.deciderAgentId === agentId || candidate.chatAgentId === agentId);
-      if (gate) return { run, stepId: gate.stepId, who: `gate agent of "${gate.stepId}"` };
+      if (gate) return { run, stepId: gate.stepId, who: `gate agent of "${gate.stepId}"`, remote: false };
     }
     return null;
   }
 
   /**
    * An agent of a run raised a tool permission request (the daemon's `agent.permission_requested`, or a sweep after a restart).
-   * The run's `permissions.on_request` decides: allow it for the human, refuse it, or open a `permission` gate. Questions,
+   * The run's `permissions.on_request` decides (`permissions.remote` for a step on another host): allow it for the human, refuse it, or open a `permission` gate. Questions,
    * plans and mode changes are not tool requests: they stay with the human. Every outcome is written to the run's history.
    */
   async onPermissionRequested(agent: { id: string; parentAgentId: string | null }, request: PermissionRequestLike & { kind: string }): Promise<void> {
@@ -1429,29 +1428,30 @@ export class Runtime {
     const owner = await this.permissionOwner(agent);
     if (!owner || this.permissionsHandled.has(key)) return;
     this.permissionsHandled.add(key);
-    const policy = owner.run.playbook.permissions?.onRequest ?? DEFAULT_PERMISSION_POLICY;
+    const applied = appliedPolicy(owner.run.playbook.permissions, owner.remote);
+    const { policy } = applied;
     const text = describePermission(request, `${owner.who} ${agent.id.slice(0, 8)}`);
     const stillWaits = () => this.waitsForRemoteAnswer(owner.run.id, owner.stepId, agent.id);
     try {
-      const rule = policy === "escalate" ? oneTimeRule(request, owner.run.playbook.permissions?.allow) : undefined;
+      const rule = policy === "escalate" ? oneTimeRule(request, applied.allow) : undefined;
       if (rule !== undefined) {
         if (!(await this.respondToPermission(agent.id, request.id, { behavior: "allow", selectedActionId: "allow_once" }, stillWaits))) return;
         await this.store.mutate(owner.run.id, (run) => engine.noteEvent(run, "permission_authorized", owner.stepId,
-          `${text.summary}: allowed once by permissions.allow rule ${rule}`, nowIso()));
+          `${text.summary}: allowed once by ${applied.rules} rule ${rule}`, nowIso()));
         return;
       }
       if (policy === "escalate") {
         const opened = await this.store.mutate(owner.run.id, (run) => {
           const gate = engine.openPermissionGate(run, { stepId: owner.stepId, agentId: agent.id, requestId: request.id, ...text }, nowIso());
-          if (gate) engine.noteEvent(run, "permission_escalated", owner.stepId, `${text.summary} (${policyText(policy)}) → gate ${gate.id}`, nowIso());
+          if (gate) engine.noteEvent(run, "permission_escalated", owner.stepId, `${text.summary} (${applied.text}) → gate ${gate.id}`, nowIso());
           return gate;
         });
         if (opened) await this.tick();
         return;
       }
       const allow = policy === "authorize";
-      if (!(await this.respondToPermission(agent.id, request.id, allow ? { behavior: "allow" } : { behavior: "deny", message: DENY_MESSAGE }, stillWaits))) return;
-      await this.store.mutate(owner.run.id, (run) => engine.noteEvent(run, allow ? "permission_authorized" : "permission_denied", owner.stepId, `${text.summary}: ${allow ? "allowed" : "denied"} by ${PERMISSION_POLICY_BY} (${policyText(policy)})`, nowIso()));
+      if (!(await this.respondToPermission(agent.id, request.id, allow ? { behavior: "allow" } : { behavior: "deny", message: denyMessage(applied.text) }, stillWaits))) return;
+      await this.store.mutate(owner.run.id, (run) => engine.noteEvent(run, allow ? "permission_authorized" : "permission_denied", owner.stepId, `${text.summary}: ${allow ? "allowed" : "denied"} by ${applied.by}`, nowIso()));
     } catch (error) {
       // Not answered: a later sweep tries again.
       this.permissionsHandled.delete(key);
@@ -1583,7 +1583,7 @@ export class Runtime {
   async onPermissionResolved(agentId: string, requestId: string | null, why = "the request was answered elsewhere"): Promise<void> {
     for (const run of this.store.list()) {
       if (!run.gates.some((gate) => (gate.kind === "permission" || gate.kind === "manager_question") && gate.status === "pending" && gate.permission?.agentId === agentId && (requestId === null || gate.permission.requestId === requestId))) continue;
-      await this.store.mutate(run.id, (current) => engine.dismissPermissionGates(current, agentId, requestId, why, nowIso()));
+      await this.store.mutate(run.id, (current) => engine.dismissPermissionGates(current, agentId, requestId, why, nowIso(), this.remoteOf(agentId) ? engine.REMOTE_PERMISSION_POLICY_BY : undefined));
     }
   }
 
