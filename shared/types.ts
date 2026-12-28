@@ -38,17 +38,30 @@ export const PermissionPolicySchema = z.enum(["authorize", "escalate", "deny"]);
 export type PermissionPolicy = z.infer<typeof PermissionPolicySchema>;
 export const DEFAULT_PERMISSION_POLICY: PermissionPolicy = "authorize";
 
+const NO_TEMPLATE = "must be a literal value: a template is not accepted here";
+
+/** Another connected Paseo host an agent runs on (ADR 2026-12-28-step-host). */
+export const StepHostSchema = z.object({
+  /** The host's id, as `list_hosts` gives it. */
+  serverId: z.string().regex(/^\S+$/, "must be a host id from list_hosts, without spaces").refine((value) => !value.includes("{{"), NO_TEMPLATE),
+  /** The checkout the agent works in: an absolute path on that host (POSIX or Windows). */
+  cwd: z.string().regex(/^(\/|[A-Za-z]:[\\/]|\\\\)/, "must be an absolute path on that host").refine((value) => !value.includes("{{"), NO_TEMPLATE),
+}).strict();
+export type StepHost = z.infer<typeof StepHostSchema>;
+
 /** One provider/model an agent may run on. */
 export const AgentTargetSchema = z.object({
   provider: z.string().optional(),
   model: z.string().optional(),
   mode: z.string().optional(),
   thinking: z.string().optional(),
+  /** Where the agent runs; unset = the plugin's own daemon. */
+  host: StepHostSchema.optional(),
 });
 export type AgentTarget = z.infer<typeof AgentTargetSchema>;
 
 /** Project fallback shorthand or an explicit provider target with its own settings. */
-export const ProviderFallbackSchema = z.union([z.string(), AgentTargetSchema.extend({
+export const ProviderFallbackSchema = z.union([z.string(), AgentTargetSchema.omit({ host: true }).extend({
   provider: z.string().regex(/^[^/\s]+$/),
   model: z.string().regex(/^\S+$/),
   mode: z.string().trim().min(1).optional(),
@@ -362,6 +375,8 @@ export const StepRouteSchema = z.object({
   mode: z.string().min(1).optional(),
   /** Refuse to start when the selected target has no explicit mode. */
   require_mode: z.boolean().optional(),
+  /** The host the agent runs on, over the one of the step's tier. */
+  host: StepHostSchema.optional(),
 }).strict();
 
 export const StepSchema = z.object({
@@ -879,6 +894,8 @@ export const AttemptSchema = z.object({
   reportToken: z.string().optional(),
   /** Workspace and launch configuration of the session eligible for re-entry. */
   reentryContext: z.string().optional(),
+  /** The connected host the attempt's agents run on; unset on the plugin's own daemon. */
+  host: StepHostSchema.optional(),
   /** Last assistant text when the agent ended without reporting. */
   lastMessage: z.string().nullable(),
   outcome: z.string().nullable(),
@@ -1731,9 +1748,23 @@ export function isFanoutAttempt(agentId: string): boolean {
   return agentId.startsWith("fanout:");
 }
 
-/** An attempt run by the plugin itself (a script check, a hand-off or a fan-out), with no agent behind it. */
+/** An agent step whose agent could not be created on its host: the failed attempt carries this id. */
+export function unstartedAttemptId(runId: string, stepId: string, attempt: number): string {
+  return `unstarted:${runId}:${stepId}:${attempt}`;
+}
+
+export function isUnstartedAttempt(agentId: string): boolean {
+  return agentId.startsWith("unstarted:");
+}
+
+/** An attempt with no agent behind it: run by the plugin itself (a script check, a hand-off or a fan-out), or never started on its host. */
 export function isAgentlessAttempt(agentId: string): boolean {
-  return isScriptAttempt(agentId) || isHandoffAttempt(agentId) || isFanoutAttempt(agentId);
+  return isScriptAttempt(agentId) || isHandoffAttempt(agentId) || isFanoutAttempt(agentId) || isUnstartedAttempt(agentId);
+}
+
+/** The connected host a step's agent runs on: its route's, else its tier's; null = the plugin's own daemon. */
+export function stepHost(step: { agent?: AgentSettings; route?: { host?: StepHost | undefined } | undefined }): StepHost | null {
+  return step.route?.host ?? step.agent?.host ?? null;
 }
 
 /** A singleton's pipeline run: it keeps the waiting lists and jobs; its batches are other runs. */

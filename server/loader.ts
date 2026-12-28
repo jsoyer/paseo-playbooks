@@ -29,7 +29,8 @@ import type {
   VarValue,
   When,
 } from "../shared/types";
-import { PermissionRuleSchema, AgentSettingsSchema, ProviderFallbackSchema, StepRouteSchema, type AgentTarget, type ProviderFallback, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_MANAGER_COMPACT, DEFAULT_MANAGER_MODE, DEFAULT_MANAGER_NUDGE, DEFAULT_PERMISSION_POLICY, DEFAULT_WARDEN, WARDEN_ACTIONS, type WardenConfig, type WardenPrConfig, type ManagerNudge, ManagerCompactSchema, ManagerModeSchema, type ManagerMode, type Isolation, type WakeOn, ScriptWhereSchema, type ScriptWhere, VarTypeSchema, VarValueSchema } from "../shared/types";
+import { isPlanReview } from "./review-authority";
+import { PermissionRuleSchema, AgentSettingsSchema, AgentTargetSchema, ProviderFallbackSchema, StepHostSchema, StepRouteSchema, stepHost, type AgentTarget, type ProviderFallback, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_MANAGER_COMPACT, DEFAULT_MANAGER_MODE, DEFAULT_MANAGER_NUDGE, DEFAULT_PERMISSION_POLICY, DEFAULT_WARDEN, WARDEN_ACTIONS, type WardenConfig, type WardenPrConfig, type ManagerNudge, ManagerCompactSchema, ManagerModeSchema, type ManagerMode, type Isolation, type WakeOn, ScriptWhereSchema, type ScriptWhere, VarTypeSchema, VarValueSchema } from "../shared/types";
 import { BusError, checkTypes, FilterValueSchema } from "./bus";
 import { JOB_TYPES } from "./job-events";
 import { OVERSIGHT_TYPES } from "./oversight-events";
@@ -65,7 +66,12 @@ const RawOutputSchema = RawVarDefSchema.extend({ value: z.string().optional() })
 const RawScalarSchema = z.union([z.string(), z.number(), z.boolean()]);
 
 /** Agent settings as written in YAML: `tier` names an entry of the defaults' `tiers`, which the other fields override. */
-const RawAgentSchema = AgentSettingsSchema.extend({ tier: z.string().min(1).optional() });
+const NoHostSchema = z.undefined({ error: "`host` is not set in an `agent` block: put it in a tier of defaults/main.yaml, or in the step's `role.route`" }).optional();
+const RawAgentSchema = AgentSettingsSchema.extend({
+  tier: z.string().min(1).optional(),
+  host: NoHostSchema,
+  fallback: z.array(AgentTargetSchema.extend({ host: NoHostSchema })).optional(),
+});
 type RawAgent = z.infer<typeof RawAgentSchema>;
 
 /** A named bundle of agent settings in `defaults/main.yaml`. */
@@ -75,10 +81,19 @@ const RawTierEntrySchema = z
     model: z.string().optional(),
     mode: z.string().optional(),
     thinking: z.string().optional(),
+    /** Another connected Paseo host the agents run on: `{ serverId, cwd }`. */
+    host: StepHostSchema.optional(),
   })
   .strict();
 /** One target, or an ordered list of targets: the next is used when the previous one is out of tokens. */
-const RawTierSchema = z.union([RawTierEntrySchema, z.array(RawTierEntrySchema).min(1)]);
+const RawTierSchema = z.union([RawTierEntrySchema, z.array(RawTierEntrySchema).min(1)], {
+  // Without this, a wrong field of either form reads "Invalid input" with no field name.
+  error: (issue) => {
+    const branches = (issue as { errors?: Array<Array<{ path: PropertyKey[]; message: string }>> }).errors;
+    const found = branches?.[Array.isArray(issue.input) ? 1 : 0];
+    return found?.length ? found.map((entry) => [entry.path.join("."), entry.message].filter(Boolean).join(": ")).join("; ") : undefined;
+  },
+});
 
 /** Who decides a gate besides a human in the panel; absent = a human. */
 const RawDeciderSchema = z
@@ -1106,7 +1121,7 @@ const RawDefaultsSchema = z.object({
     silence: z.unknown().optional(),
     archive_agents: z.unknown().optional(),
   });
-type RawDefaults = Omit<z.infer<typeof RawDefaultsSchema>, "tiers"> & { tiers?: Tiers; managerCompact?: ManagerCompact; managerNudge?: Partial<ManagerNudge>; wardenConfig?: WardenConfig; wardenPr?: WardenPrConfig | null; managerMode?: ManagerMode; agentRules?: string[]; quotaLimits?: QuotaLimitsLayer };
+type RawDefaults = Omit<z.infer<typeof RawDefaultsSchema>, "tiers" | "agent" | "manager"> & { tiers?: Tiers; agent?: AgentSettings; manager?: AgentSettings; managerCompact?: ManagerCompact; managerNudge?: Partial<ManagerNudge>; wardenConfig?: WardenConfig; wardenPr?: WardenPrConfig | null; managerMode?: ManagerMode; agentRules?: string[]; quotaLimits?: QuotaLimitsLayer };
 
 function formatZodError(file: string, error: z.ZodError): string[] {
   return error.issues.map((issue) => {
@@ -1148,6 +1163,8 @@ function mergeAgent(...layers: Array<AgentSettings | undefined>): AgentSettings 
       delete merged.fallback;
       if (layer.tier === undefined) delete merged.tier;
     }
+    // The host belongs to the tier: another tier brings its own, or none. Inline fields keep it, so a model change never moves a step to the local daemon.
+    if (layer.tier !== undefined) delete merged.host;
     for (const [key, value] of Object.entries(layer)) {
       if (value !== undefined) (merged as Record<string, unknown>)[key] = value;
     }
@@ -1175,7 +1192,12 @@ function resolveAgent(raw: RawAgent | undefined, tiers: Tiers, at: string, fail:
     fail(`${at}: unknown tier "${tier}"${known.length ? ` (defined in defaults/main.yaml: ${known.join(", ")})` : "; define it under `tiers:` in defaults/main.yaml"}`);
     return own;
   }
-  return mergeAgent(found, own, { tier });
+  return mergeAgent(found, own, { tier, ...(found.host ? { host: found.host } : {}) });
+}
+
+/** Only a step's agent runs on another host: anything else whose tier has a `host` is an error, never a silent local run. */
+function refuseHost(agent: AgentSettings | undefined, at: string, who: string, fail: (message: string) => void): void {
+  if (agent?.host) fail(`${at}: ${who} runs on the plugin's own daemon and its tier${agent.tier ? ` "${agent.tier}"` : ""} has a \`host\`: use a tier without one`);
 }
 
 function toVarDef(raw: z.infer<typeof RawVarDefSchema> | null): VarDef {
@@ -1260,11 +1282,13 @@ async function loadDefaults(root: string, relDir: string): Promise<{ defaults: R
     if (!ID.test(name)) errors.push(`${rel}: tiers.${name}: invalid name (lowercase letters, digits, - and _)`);
     if (Array.isArray(tier)) {
       const [first, ...rest] = tier;
+      if (rest.length > 0 && tier.some((target) => target.host)) errors.push(`${rel}: tiers.${name}: \`host\` does not go in a tier with several targets: an attempt cannot fail over from one host to another. Give the host its own single-target tier`);
       tiers[name] = rest.length > 0 ? { ...first, fallback: rest } : { ...first };
     } else tiers[name] = tier;
   }
   const fail = (message: string) => errors.push(`${rel}: ${message}`);
-  const defaults: RawDefaults = { ...parsed.data, tiers };
+  const { agent: _agent, manager: _manager, ...plain } = parsed.data;
+  const defaults: RawDefaults = { ...plain, tiers };
   const quotaLimits = quotaLimitsLayerOf({ quota_limits: parsed.data.quota_limits, rate_limits: parsed.data.rate_limits, closed_hours: parsed.data.closed_hours });
   if (quotaLimits) defaults.quotaLimits = quotaLimits;
   if (parsed.data.rate_limit !== undefined) noteDeprecatedKey("rate_limit", "quota_limit");
@@ -1272,6 +1296,7 @@ async function loadDefaults(root: string, relDir: string): Promise<{ defaults: R
   if (parsed.data.manager) {
     const { compact, nudge, lifecycle, ...settings } = parsed.data.manager;
     defaults.manager = resolveAgent(settings, tiers, "manager", fail);
+    refuseHost(defaults.manager, "manager", "a Playbook Manager", fail);
     if (nudge !== undefined) defaults.managerNudge = resolveManagerNudge(nudge, "manager.nudge", fail);
     if (compact !== undefined) defaults.managerCompact = compact;
     if (lifecycle !== undefined) {
@@ -1584,13 +1609,15 @@ async function readProjectPlaybooksManagerDir(repoRel: string, repoRoot: string,
           const tiers = loadedDefaults?.defaults.tiers ?? {};
           const fail = (message: string) => errors.push(`${rel}/project_manager.yaml: ${message}`);
           const own = resolveAgent({ ...(ownTier !== undefined ? { tier: ownTier } : {}), ...settings }, tiers, key, fail) ?? {};
-          const { fallback: ownFallback, ...ownFields } = own;
+          refuseHost(own, key, "a Project Playbooks Manager", fail);
+          const { fallback: ownFallback, host: _host, ...ownFields } = own;
           let subagents: ProjectPlaybooksManagerSubagents | undefined;
           if (rawSubagents) {
             const { mode, archive_workspace, archive_after, tier: subTier, provider: subProvider, model: subModel, ...restSub } = rawSubagents;
             void restSub;
             const resolved = resolveAgent({ ...(subTier !== undefined ? { tier: subTier } : {}), ...(subProvider !== undefined ? { provider: subProvider } : {}), ...(subModel !== undefined ? { model: subModel } : {}), ...(typeof mode === "string" && MODE_ID.test(mode) ? { mode } : {}) }, tiers, `${key}.subagents`, fail) ?? {};
-            const { fallback: subFallback, mode: tierMode, ...subFields } = resolved;
+            refuseHost(resolved, `${key}.subagents`, "a Project Playbooks Manager's subagent", fail);
+            const { fallback: subFallback, mode: tierMode, host: _subHost, ...subFields } = resolved;
             subagents = { ...subFields };
             if (subTier !== undefined) subagents.tier = subTier;
             if (subFallback && subFallback.length > 0) subagents.fallback = subFallback;
@@ -2146,7 +2173,9 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     }
     const decider = roles[raw.role];
     if (decider && !decider.readonly) err(`${at}.role: role "${raw.role}" decides gates, so it must be \`readonly: true\``);
-    return { by: "role", role: raw.role, agent: mergeAgent(defaults.agent, playbookAgent, decider?.agent, resolveAgent(raw.agent, tiers, `${at}.agent`, err)) };
+    const agent = mergeAgent(defaults.agent, playbookAgent, decider?.agent, resolveAgent(raw.agent, tiers, `${at}.agent`, err));
+    refuseHost(agent, `${at}.agent`, "a gate's decider", err);
+    return { by: "role", role: raw.role, agent };
   };
 
   // Steps, first pass. A `playbook:` step is a placeholder until expansion below.
@@ -2687,7 +2716,12 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (autoStartResolved === false) step.autoStart = false;
     const notify = rawStep.manage?.notify ?? defaults.manage?.notify;
     if (notify === true && step.kind !== "gate") step.notify = true;
-    if (step.kind === "agent") step.reuseAgentOnReentry = roleStep?.reentry?.reuse_agent ?? true;
+    if (step.kind === "agent") {
+      const hosted = stepHost(step) !== null;
+      if (hosted && roleStep?.reentry?.reuse_agent) err(`${where}: role.reentry.reuse_agent: a step with a \`host\` gets a new agent for each attempt; remove it`);
+      if (hosted && step.paceOnHold === "fallback") err(`${where}: role.pacing.on_hold: a step with a \`host\` has a single target and no fallback; remove it`);
+      step.reuseAgentOnReentry = !hosted && (roleStep?.reentry?.reuse_agent ?? true);
+    }
     const archiveAgents = roleStep?.archive_agents ?? defaults.role?.archive_agents;
     if (archiveAgents !== undefined && !isGate && !isScript) step.archiveAgents = archiveAgents;
     steps.push(step);
@@ -2887,6 +2921,19 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     // The repository default never reaches a singleton (its batches share one pipeline workspace); asking for it there is an error.
     if (resolveIsolation(pb.isolation, undefined).mode === "worktree") err("`isolation: worktree` does not apply to a singleton: its batches share one pipeline workspace");
     isolation = { ...isolation, mode: "none" };
+  }
+  if (errors.length === 0) {
+    for (const step of finalSteps) {
+      const host = stepHost(step);
+      if (step.kind !== "agent" || !host) continue;
+      const at = `step "${step.id}": \`host\` (${host.serverId})`;
+      if (isolation.mode === "worktree") err(`${at} does not work with \`isolation: { mode: worktree }\`: the run's worktree is on the plugin's own disk`);
+      if (singleton) err(`${at} does not work in a singleton: its batches share one local workspace`);
+      else if (step.role && roles[step.role]?.readonly) err(`${at} does not work with the readonly role "${step.role}": the plugin checks a readonly step by reading its checkout on the local disk`);
+      if (step.needs.some((need) => finalSteps.some((candidate) => candidate.id === need && isPlanReview(candidate)))) {
+        err(`${at} cannot implement a reviewed plan: the plugin checks the authorized revision in the local checkout`);
+      }
+    }
   }
   // A template of its own may name only declared inputs (a repository default is checked when a run starts: an unknown name keeps the default title).
   for (const name of workspaceTitleRefs(pb.workspace?.title ?? "")) {
