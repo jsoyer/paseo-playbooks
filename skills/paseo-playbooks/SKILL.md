@@ -123,7 +123,7 @@ manager_recovery: { retry: true }  # a quota-blocked manager is recovered by its
 slow_warning: { runs: 10, factor: 2 }  # warn when a step takes more than factor x the mean of its last `runs` completed runs (defaults shown; also allowed in a playbook)
 agent_rules: ["Prefer simple, separate shell commands."]  # house rules added to the prompt of every agent of the folder (a playbook can add its own `agent_rules:`; at most 20 rules of 500 characters; see "Agent rules")
 gates: { on_behalf: allow }  # allow (default) | deny: whether an agent outside the runs may answer a human gate with resume_gate, with the human's own answer
-permissions: { on_request: authorize }  # authorize (default) | escalate | deny: what the plugin does when an agent of a run raises a tool permission request (see "Permission requests"; also allowed in a playbook)
+permissions: { on_request: authorize }  # authorize (default) | escalate | deny: what the plugin does when an agent of a run raises a tool permission request (see "Permission requests"; also allowed in a playbook). `remote: { on_request }` is for steps on another host
 role:                  # defaults for agent steps, in the shape of a step's `role:` block
   silence: 30m         # remind a step agent after this long without activity (default 30m; off to disable)
   archive_agents: true # archive step agents once the run no longer needs them (default true)
@@ -185,9 +185,9 @@ tiers:
   relying on it. The plugin does not fetch it. Declare an output for the branch when a later step needs it.
 - A host that is not connected, or stops answering, fails the attempt with a message naming it (the step's `retries` apply). The step
   never runs on the local daemon instead.
-- Its tool permission requests follow the run's `permissions.on_request`, answered on its host. The default, `authorize`, therefore
-  allows them on that machine too, without a human: use `escalate` or `deny` when it needs more care. A gate whose host cannot be reached
-  stays open. Questions and plans are answered by a human in the agent's conversation on its host.
+- Its tool permission requests follow `permissions.remote`, not the local policy, and are answered on its host. Unless you write
+  `permissions: { remote: { on_request: authorize } }`, a human decides each one in a gate (or it is denied, when the local policy is
+  `deny`), so an unattended run needs that setting or a `mode` that does not ask. A gate whose host cannot be reached stays open. Questions and plans are answered by a human in the agent's conversation on its host.
 - The panel opens its conversation on its host, when the app is connected to that host.
 - It may run at the same time as an editing step on another host, or as a local one. If its `serverId` is the plugin's own daemon, the
   two do not run together: the second start is refused.
@@ -1421,6 +1421,22 @@ Only `copilot` / `execute` is supported. Use letters and digits (ASCII), undersc
 The original full command must match exactly, including case, and agree with the shell detail. A missing or ambiguous
 one-time action, changed payload, other provider or different command opens a gate. History records the matching rule number.
 This covers requests reaching Playbooks. It cannot restrict provider bypass modes, working directories or script contents.
+
+For steps that run on another host (a tier or `role.route` with a `host`), a `remote` block holds the same two fields:
+
+```yaml
+permissions:
+  on_request: authorize          # agents on this daemon
+  remote:                        # agents of a step with a `host`
+    on_request: escalate
+    allow:
+      - { provider: copilot, tool: execute, command: git status }
+```
+
+`remote.on_request` unset is `escalate`, or `deny` when the local policy is `deny`: a request on another machine is never allowed
+without a human unless `remote` says so. The local `allow` list does not apply there; `remote.allow` requires `on_request: escalate` in
+the same `remote` block. A playbook's `remote.on_request` goes over the defaults', and its own `remote` block replaces the inherited
+`remote.allow`. A playbook that only sets `on_request: deny` keeps a `remote.on_request: authorize` of the defaults: set `remote` too.
 
 Only tool requests are handled by the policy: a plan or a mode change stays with the human. The Playbook Manager's own
 question (AskUserQuestion) is mirrored as a `manager_question` gate (below). Every outcome is

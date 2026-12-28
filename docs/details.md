@@ -699,6 +699,20 @@ The original full command must match exactly, including case, and agree with the
 one-time action, changed payload, other provider or different command opens a gate. History records the matching rule number.
 This covers requests reaching Playbooks. It cannot restrict provider bypass modes, working directories or script contents.
 
+For steps that run on another host (a tier or `role.route` with a `host`), a `remote` block holds the same two fields:
+
+```yaml
+permissions:
+  on_request: authorize          # agents on this daemon
+  remote:                        # agents of a step with a `host`
+    on_request: escalate
+    allow:
+      - { provider: copilot, tool: execute, command: git status }
+```
+
+Unset, `remote.on_request` is `escalate`, or `deny` when the local policy is `deny`; the local `allow` list never applies to a
+remote agent. See `docs/adrs/2026-12-28-remote-permission-policy.md`.
+
 A question the Playbook Manager asks the human in its own conversation (AskUserQuestion) is no run gate, so it would be
 invisible in the panel. The plugin mirrors it as a `manager_question` gate: it is listed under "Needs you" with the run, the
 question and its options as buttons (plus "Something else" for a typed answer; a question without options takes a typed
