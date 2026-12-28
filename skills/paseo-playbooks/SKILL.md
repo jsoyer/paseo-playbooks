@@ -184,7 +184,10 @@ tiers:
   `branchCheck: { result: found | missing | unverified, detail?, commit? }`; `unverified` means nobody saw the branch, so check it before
   relying on it. The plugin does not fetch it. Declare an output for the branch when a later step needs it.
 - A host that is not connected, or stops answering, fails the attempt with a message naming it (the step's `retries` apply). The step
-  never runs on the local daemon instead.
+  never runs on the local daemon instead. "cannot be reached" is about the connection; "could not start an agent" is the host refusing.
+- After a restart of the plugin's daemon the plugin does nothing until its first local event: an agent turn on that daemon, a playbook
+  tool call, or the panel being opened. Until then a remote step that has finished still shows `running`. Open the panel to wake it,
+  above all for a run with no manager.
 - Its tool permission requests follow `permissions.remote`, not the local policy, and are answered on its host. Unless you write
   `permissions: { remote: { on_request: authorize } }`, a human decides each one in a gate (or it is denied, when the local policy is
   `deny`), so an unattended run needs that setting or a `mode` that does not ask. A gate whose host cannot be reached stays open. Questions and plans are answered by a human in the agent's conversation on its host.

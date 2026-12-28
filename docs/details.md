@@ -547,7 +547,8 @@ with that tag.
   the run from the panel and start again.
 - After a daemon restart, recovery starts at the plugin's first event (the app connecting, an
   agent opening a session), not when the daemon starts. A step's timeout keeps counting while
-  the daemon is down.
+  the daemon is down. A step on another host sends no event here, so it stays `running` after it
+  finished until something else wakes the plugin; opening the panel does.
 - Live step timer: a running step shows `running for 45s` (`<1s`, `45s`, `12m`, `1h05m`) in its graph card and in its
   details sheet, for the current attempt, ticking every second from one shared clock (`client/now.tsx`). A step
   waiting on a pending gate shows none, and it disappears once the step is over.
