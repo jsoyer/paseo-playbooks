@@ -1,0 +1,39 @@
+# Answer a remote step agent's permission requests
+
+## Status
+
+Accepted
+
+Extends `2026-12-28-step-host.md`.
+
+## Context
+
+The daemon's permission hooks fire only for agents of the plugin's own daemon, so a remote step agent that asked for a
+permission waited for someone to answer on its host. `respondToPermission` sends the answer and returns: it does not say
+whether the host received it.
+
+## Decision
+
+- While the plugin waits for a remote turn and the agent stops for a permission, it reads the agent's
+  `pendingPermissions` on its host and gives each request to the same code as a local one. `permissions.on_request`, the
+  `allow` rules and `permission` gates apply unchanged, and the answer goes to the agent's host.
+- An answer counts once the host no longer lists the request. Until then nothing is recorded as answered.
+- A gate of a remote agent is answered on the host first and decided in the run after. If the host does not confirm, the
+  caller gets an error, the history says so (`permission_unanswered`) and the gate stays open. A local gate keeps its
+  order: decided, then answered.
+- A request that is not pending any more on the host is never answered. That holds after a restart too: the host's list,
+  not the plugin's memory, says what is left to answer.
+- A gate stays open while its host cannot be reached, and the step is not given up meanwhile (its own timeout still
+  applies): an agent that waits for a human has no work to lose. The gate closes when the host says the request is gone, or
+  when the step stops waiting for that agent.
+- Questions, plans and mode changes stay with a human, as for a local agent. The manager is told once to have them
+  answered on the host.
+
+## Consequences
+
+- With the default policy (`authorize`), the plugin allows tool requests on another machine for the human, as it does
+  locally. Use `escalate` or `deny` where that host needs more care.
+- Requests of a remote agent's own subagents are not seen: only the step agent's turn is followed. Step agents are told
+  not to create agents.
+- If the plugin stops between the host's confirmation and the record, the gate closes as "the request no longer exists":
+  the answer was given once, but the run does not say by whom.
