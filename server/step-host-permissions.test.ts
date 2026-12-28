@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { openPermissionGate } from "./engine";
 import { block, history, playbook, type PermissionRequest, RESULT, setup } from "../test/step-host-fixture";
 
 const bash = (id: string, command = "make test"): PermissionRequest => ({ id, name: "Bash", kind: "tool", input: { command } });
@@ -165,5 +166,107 @@ describe("a remote step agent's permission request", () => {
     remote.agents.get("remote-1")!.pending = [];
     remote.end("remote-1", block(RESULT));
     await settled("reported");
+  });
+});
+
+describe("what may change while a remote gate is being answered", () => {
+  const now = () => new Date().toISOString();
+  /** Runs `change` once, during the `nth` read of the agent that the decision makes. */
+  async function deciding(change: (ctx: Awaited<ReturnType<typeof started>>) => Promise<unknown>, options: { read: "before" | "after"; policy?: string }) {
+    const ctx = await started(options.policy ?? "escalate");
+    ctx.remote.ask("remote-1", bash("r1"));
+    const { id } = await ctx.gate();
+    let changed = false;
+    ctx.remote.state.onRefresh = async () => {
+      if (changed || !deciding || (options.read === "after") !== ctx.remote.answers.length > 0) return;
+      changed = true;
+      await change(ctx);
+    };
+    let deciding = false;
+    const by = (managerId?: string, ref = id, decision = "allow") => {
+      deciding = true;
+      return ctx.runtime.decideGate("run_x", ref, { decision, comment: null, by: "Ada", via: managerId ? "chat" : "panel", now: now() }, managerId);
+    };
+    return { ...ctx, id, by };
+  }
+  const replaceManager = ({ store }: { store: { mutate(id: string, fn: (run: { managerAgentId: string }) => void): Promise<unknown> } }) => store.mutate("run_x", (run) => void (run.managerAgentId = "m2"));
+
+  it("refuses a manager that was already replaced", async () => {
+    const { store, remote, run, by } = await deciding(async () => undefined, { read: "before" });
+    await replaceManager({ store });
+    await expect(by("m")).rejects.toThrow(/Manager changed during gate decision/);
+    expect(remote.answers).toEqual([]);
+    expect(PENDING(run())).toHaveLength(1);
+  });
+
+  it("refuses a manager replaced while the host is read", async () => {
+    const { store, remote, run, by } = await deciding(replaceManager, { read: "before" });
+    await expect(by("m")).rejects.toThrow(/Manager changed during gate decision/);
+    expect(remote.answers).toEqual([]);
+    expect(PENDING(run())).toHaveLength(1);
+    expect(history(store, "permission_unanswered")).toEqual([]);
+  });
+
+  it("lets a panel decision through whoever the manager is", async () => {
+    const { remote, run, by } = await deciding(replaceManager, { read: "before" });
+    await by();
+    expect(remote.answers).toHaveLength(1);
+    expect(run().gates[0]).toMatchObject({ status: "allow", decidedBy: "Ada" });
+  });
+
+  it("records a decision the host has, and notes that the manager changed meanwhile", async () => {
+    const { store, remote, run, by } = await deciding(replaceManager, { read: "after" });
+    await by("m");
+    expect(remote.answers).toHaveLength(1);
+    expect(run().gates[0]).toMatchObject({ status: "allow", decidedBy: "Ada" });
+    expect(history(store, "permission_authorized").join()).toMatch(/the manager changed while the answer was on its way/);
+  });
+
+  it("sends one answer for a manager's and a panel's decision at once", async () => {
+    const { remote, run, by } = await deciding(async () => undefined, { read: "before" });
+    const results = await Promise.allSettled([by("m"), by(undefined, undefined, "deny")]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(remote.answers).toHaveLength(1);
+    expect(run().gates[0]!.status).toBe(remote.answers[0]!.behavior);
+  });
+
+  it("does not answer for a run canceled while the host is read", async () => {
+    const { remote, by } = await deciding(({ runtime }) => runtime.cancelRun("run_x", "stop", null), { read: "before" });
+    remote.state.ignoreStops = true;
+    await expect(by()).rejects.toThrow(/no longer waits/);
+    expect(remote.answers).toEqual([]);
+  });
+
+  it("does not answer a gate closed while the host is read, nor another gate of the same step", async () => {
+    const { remote, run, by } = await deciding(({ store, runtime }) => runtime.onPermissionResolved("remote-1", "r1").then(() => store.mutate("run_x", (current) => void openPermissionGate(current, { stepId: "work", agentId: "remote-1", requestId: "r2", tool: "Bash", summary: "another", details: "" }, now()))), { read: "before" });
+    expect((await by(undefined, "work")).alreadyDecided).toBe(true);
+    expect(remote.answers).toEqual([]);
+    expect(run().gates.map((gate) => gate.status)).toEqual(["dismissed", "pending"]);
+  });
+
+  it("keeps the decision when the agent ends its turn before the answer is confirmed", async () => {
+    const { store, remote, run, by, settled } = await deciding(async (ctx) => {
+      ctx.remote.end("remote-1", block(RESULT));
+      await ctx.settled("reported");
+    }, { read: "after" });
+    await by();
+    await settled("reported");
+    expect(run().gates[0]).toMatchObject({ status: "allow", decidedBy: "Ada" });
+    expect(history(store, "permission_authorized")).toHaveLength(1);
+  });
+
+  it("does not answer by policy for a run canceled while the host is read", async () => {
+    const { runtime, store, remote } = await started();
+    let reads = 0;
+    remote.state.ignoreStops = true;
+    remote.state.onRefresh = async () => {
+      // The first read lists the request; the second one precedes the answer.
+      if (++reads === 2) await runtime.cancelRun("run_x", "stop", null);
+    };
+    remote.ask("remote-1", bash("r1"));
+    await vi.waitFor(() => expect(store.get("run_x")!.status).toBe("canceled"));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(remote.answers).toEqual([]);
+    expect(history(store, "permission_authorized")).toEqual([]);
   });
 });

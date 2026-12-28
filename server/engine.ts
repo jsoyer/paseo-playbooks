@@ -2803,6 +2803,16 @@ function decidePermission(run: Run, gate: Gate, decision: GateDecision, fx: Effe
   return fx;
 }
 
+/**
+ * Records a permission decision its agent already received on another host. The gate may have been closed since (the agent went on
+ * and ended its turn, the run was canceled): the decision still is what happened, so it replaces that closing.
+ */
+export function recordDeliveredPermission(run: Run, gateId: string, decision: GateDecision): { gate: Gate; alreadyDecided: boolean } {
+  const gate = findGate(run, gateId);
+  if (gate?.kind === "permission" && gate.status === "dismissed") gate.status = "pending";
+  return decideGate(run, gateId, decision);
+}
+
 /** A human answers an admission gate: retry (the runtime checks again at once), withdraw the job, or admit it anyway. */
 function decideAdmission(run: Run, gate: Gate, decision: GateDecision, fx: Effects): Effects {
   if (decision.via === "manager" || decision.via === "role") throw new EngineError(`gate "${gate.id}" asks whether to admit job ${gate.jobId}: a human decides it in the Playbooks panel`);

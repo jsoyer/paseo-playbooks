@@ -40,8 +40,8 @@ interface FakeAgent { pending: PermissionRequest[]; id: string; options?: Record
 /** One daemon. A turn runs from `send` until the test ends it with `end`. */
 export function fakeDaemon(name: string) {
   const agents = new Map<string, FakeAgent>();
-  /** `dropAnswers`: permission answers are sent and never arrive, as on a link that just died. */
-  const state = { down: null as string | null, openError: null as string | null, dropAnswers: false };
+  /** `dropAnswers`: permission answers are sent and never arrive, as on a link that just died. `ignoreStops`: a host too slow to stop its agent yet. */
+  const state = { down: null as string | null, openError: null as string | null, dropAnswers: false, ignoreStops: false, onRefresh: null as (() => Promise<void>) | null };
   const answers: PermissionAnswer[] = [];
   const opened: unknown[] = [];
   const guard = () => {
@@ -55,6 +55,7 @@ export function fakeDaemon(name: string) {
   const ref = (id: string) => ({
     id,
     refresh: async () => {
+      await state.onRefresh?.();
       guard();
       const agent = agents.get(id);
       return agent ? { agent: { id, status: agent.status, archivedAt: agent.archivedAt, provider: "claude", model: null, workspaceId: "ws", pendingPermissions: [...agent.pending] } } : null;
@@ -77,6 +78,7 @@ export function fakeDaemon(name: string) {
     },
     reload: async () => {
       guard();
+      if (state.ignoreStops) return;
       const agent = agents.get(id)!;
       agent.reloads += 1;
       agent.status = "idle";
@@ -90,6 +92,7 @@ export function fakeDaemon(name: string) {
     },
     archive: async () => {
       guard();
+      if (state.ignoreStops) return;
       agents.get(id)!.archivedAt = "now";
     },
     timeline: { refetch: async () => (guard(), { entries: agents.get(id)!.entries, hasOlder: false, startCursor: null }) },

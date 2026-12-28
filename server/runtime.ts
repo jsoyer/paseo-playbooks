@@ -1430,10 +1430,11 @@ export class Runtime {
     this.permissionsHandled.add(key);
     const policy = owner.run.playbook.permissions?.onRequest ?? DEFAULT_PERMISSION_POLICY;
     const text = describePermission(request, `${owner.who} ${agent.id.slice(0, 8)}`);
+    const stillWaits = () => this.waitsForRemoteAnswer(owner.run.id, owner.stepId, agent.id);
     try {
       const rule = policy === "escalate" ? oneTimeRule(request, owner.run.playbook.permissions?.allow) : undefined;
       if (rule !== undefined) {
-        if (!(await this.respondToPermission(agent.id, request.id, { behavior: "allow", selectedActionId: "allow_once" }))) return;
+        if (!(await this.respondToPermission(agent.id, request.id, { behavior: "allow", selectedActionId: "allow_once" }, stillWaits))) return;
         await this.store.mutate(owner.run.id, (run) => engine.noteEvent(run, "permission_authorized", owner.stepId,
           `${text.summary}: allowed once by permissions.allow rule ${rule}`, nowIso()));
         return;
@@ -1448,7 +1449,7 @@ export class Runtime {
         return;
       }
       const allow = policy === "authorize";
-      if (!(await this.respondToPermission(agent.id, request.id, allow ? { behavior: "allow" } : { behavior: "deny", message: DENY_MESSAGE }))) return;
+      if (!(await this.respondToPermission(agent.id, request.id, allow ? { behavior: "allow" } : { behavior: "deny", message: DENY_MESSAGE }, stillWaits))) return;
       await this.store.mutate(owner.run.id, (run) => engine.noteEvent(run, allow ? "permission_authorized" : "permission_denied", owner.stepId, `${text.summary}: ${allow ? "allowed" : "denied"} by ${PERMISSION_POLICY_BY} (${policyText(policy)})`, nowIso()));
     } catch (error) {
       // Not answered: a later sweep tries again.
@@ -1461,9 +1462,10 @@ export class Runtime {
   /**
    * Answers an agent's permission request on the daemon it runs on. For an agent on another host (ADR
    * 2026-12-28-remote-step-permissions) it returns once that host no longer lists the request, false when the request was already
-   * gone, and throws when the host cannot be reached or does not confirm.
+   * gone, and throws when the host cannot be reached or does not confirm. Reading that host takes time, so `mayAnswer` is asked in the
+   * same turn as the answer is sent: false sends nothing.
    */
-  private async respondToPermission(agentId: string, requestId: string, response: { behavior: "allow"; selectedActionId?: string } | { behavior: "deny"; message: string }): Promise<boolean> {
+  private async respondToPermission(agentId: string, requestId: string, response: { behavior: "allow"; selectedActionId?: string } | { behavior: "deny"; message: string }, mayAnswer: () => boolean): Promise<boolean> {
     const remote = this.remoteOf(agentId);
     if (!remote) {
       await this.api().agents.ref(agentId).respondToPermission({ requestId, response });
@@ -1474,7 +1476,7 @@ export class Runtime {
       const current = (await agent.refresh())?.agent;
       return Boolean(current && !current.archivedAt && current.pendingPermissions?.some((request) => request.id === requestId));
     };
-    if (!(await isOpen())) return false;
+    if (!(await isOpen()) || !mayAnswer()) return false;
     await agent.respondToPermission({ requestId, response });
     for (const delay of REMOTE_CONFIRM_MS) {
       if (!(await isOpen())) return true;
@@ -1493,11 +1495,18 @@ export class Runtime {
     await this.store.mutate(runId, (run) => engine.noteEvent(run, "permission_unanswered", stepId, `${summary}: not answered on host "${remote.host.serverId}" (${why}); the request stays open`, nowIso()));
   }
 
+  /** Whether the run still goes on and this remote agent still is its step's running attempt. */
+  private waitsForRemoteAnswer(runId: string, stepId: string, agentId: string): boolean {
+    const run = this.store.get(runId);
+    return run !== undefined && isActive(run) && this.remoteAttempt(runId, stepId, agentId) !== null;
+  }
+
   /**
    * The decision of a permission gate whose agent runs on another host: answered there first, then recorded, so a decision that did
-   * not arrive never looks like one that did. Null when the gate is not such a gate (the caller goes on as usual).
+   * not arrive never looks like one that did. What the local path checks inside its mutation is checked here in the same turn as the
+   * answer is sent. Null when the gate is not such a gate (the caller goes on as usual).
    */
-  private async decideRemotePermission(runId: string, gateId: string, decision: engine.GateDecision): Promise<{ alreadyDecided: boolean; gate: Gate } | null> {
+  private async decideRemotePermission(runId: string, gateId: string, decision: engine.GateDecision, managerId?: string): Promise<{ alreadyDecided: boolean; gate: Gate } | null> {
     const run = this.store.get(runId);
     if (!run?.gates.some((gate) => gate.kind === "permission" && gate.status === "pending" && gate.permission && this.remoteOf(gate.permission.agentId))) return null;
     // The engine's own checks, on a copy: who may decide, and which choices the gate has.
@@ -1505,20 +1514,36 @@ export class Runtime {
     const permission = gate.permission;
     const remote = permission && this.remoteOf(permission.agentId);
     if (alreadyDecided || gate.kind !== "permission" || !permission || !remote) return null;
+    const managerChanged = () => managerId !== undefined && this.store.get(runId)?.managerAgentId !== managerId;
+    let refusal: UserError | null = null;
+    let closed: Gate | null = null;
+    // Reads `gate.id`, not `gateId`: a step id could name another gate by now.
+    const mayAnswer = () => {
+      const live = this.store.get(runId)?.gates.find((candidate) => candidate.id === gate.id && candidate.permission?.requestId === permission.requestId);
+      refusal = null;
+      closed = null;
+      if (managerChanged()) refusal = new UserError("Manager changed during gate decision.");
+      else if (!this.waitsForRemoteAnswer(runId, gate.stepId, permission.agentId)) refusal = new UserError(`gate "${gate.id}": its step no longer waits for an answer`);
+      else if (live?.status !== "pending") closed = live ?? gate;
+      return refusal === null && closed === null;
+    };
     const key = `${permission.agentId}/${permission.requestId}`;
     if (this.answeringRemote.has(key)) throw new UserError(`gate "${gate.id}" is being answered right now`);
     this.answeringRemote.add(key);
     try {
-      let answered: boolean;
+      let answered = false;
       try {
-        answered = await this.respondToPermission(permission.agentId, permission.requestId, permissionResponse(gate));
+        answered = mayAnswer() && await this.respondToPermission(permission.agentId, permission.requestId, permissionResponse(gate), mayAnswer);
       } catch (error) {
         await this.noteUnanswered(runId, gate.stepId, permission.agentId, permission.requestId, gate.summary, errorText(error));
         throw new UserError(`could not answer gate "${gate.id}" on host "${remote.host.serverId}": ${errorText(error)}. The request stays open: try again.`);
       }
+      if (refusal) throw refusal;
+      if (closed) return { alreadyDecided: true, gate: closed };
       if (!answered) throw new UserError(`the request of gate "${gate.id}" is no longer open on host "${remote.host.serverId}": it was answered there or its agent stopped`);
-      const result = await this.store.mutate(runId, (current) => engine.decideGate(current, gateId, decision));
-      await this.notePermissionDecision(runId, gate);
+      // The host has the answer: whatever changed since, it is recorded.
+      const result = await this.store.mutate(runId, (current) => engine.recordDeliveredPermission(current, gate.id, decision));
+      await this.notePermissionDecision(runId, gate, managerChanged() ? "; the manager changed while the answer was on its way" : "");
       return { alreadyDecided: result.alreadyDecided, gate: result.gate };
     } finally {
       this.answeringRemote.delete(key);
@@ -1582,9 +1607,9 @@ export class Runtime {
     await this.notePermissionDecision(runId, gate);
   }
 
-  private async notePermissionDecision(runId: string, gate: Gate): Promise<void> {
+  private async notePermissionDecision(runId: string, gate: Gate, note = ""): Promise<void> {
     const allow = gate.status === "allow";
-    await this.store.mutate(runId, (run) => engine.noteEvent(run, allow ? "permission_authorized" : "permission_denied", gate.stepId, `${gate.summary}: ${allow ? "allowed" : "denied"} by ${gate.decidedBy ?? "a human"} (gate ${gate.id})`, nowIso()));
+    await this.store.mutate(runId, (run) => engine.noteEvent(run, allow ? "permission_authorized" : "permission_denied", gate.stepId, `${gate.summary}: ${allow ? "allowed" : "denied"} by ${gate.decidedBy ?? "a human"} (gate ${gate.id})${note}`, nowIso()));
   }
 
   /**
@@ -6828,7 +6853,7 @@ export class Runtime {
 
   /** A gate decision from the panel (wakes the manager) or from chat via resume (does not). */
   async decideGate(runId: string, gateId: string, decision: engine.GateDecision, managerId?: string): Promise<{ alreadyDecided: boolean; gate: Run["gates"][number] }> {
-    const remote = await this.decideRemotePermission(runId, gateId, decision);
+    const remote = await this.decideRemotePermission(runId, gateId, decision, managerId);
     if (remote) return remote;
     const result = await this.store.mutate(runId, (current) => {
       if (managerId && current.managerAgentId !== managerId) throw new UserError("Manager changed during gate decision.");

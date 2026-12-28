@@ -21,6 +21,9 @@ whether the host received it.
 - A gate of a remote agent is answered on the host first and decided in the run after. If the host does not confirm, the
   caller gets an error, the history says so (`permission_unanswered`) and the gate stays open. A local gate keeps its
   order: decided, then answered.
+- Reading the host takes time, so everything a local decision checks in one mutation is checked again in the same turn as
+  the answer is sent: the caller still manages the run, the gate is still open, the run and the step still wait. After
+  that the decision is recorded whatever changed, since the agent has it.
 - A request that is not pending any more on the host is never answered. That holds after a restart too: the host's list,
   not the plugin's memory, says what is left to answer.
 - A gate stays open while its host cannot be reached, and the step is not given up meanwhile (its own timeout still
