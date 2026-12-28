@@ -158,3 +158,20 @@ steps:
     expect(await errorsOf(one("{ name: investigator, agent: { tier: gpu } }", "singleton: {}\n"))).toMatch(/does not work in a singleton/);
   });
 });
+
+describe("editing steps that may overlap", () => {
+  const OVERLAP = /steps "a" and "b" can run at the same time and both may edit files/;
+  const tiers = `${TIERS}  gpu2: { provider: claude, model: m, host: { serverId: srv_gpu, cwd: /home/me/other } }
+  mac: { provider: claude, model: m, host: { serverId: srv_mac, cwd: /home/me/repo } }
+`;
+  const two = (a: string, b: string, needs = "") => `title: P\nsteps:\n  - id: a\n    role: { name: implementer, agent: { tier: ${a} } }\n  - id: b\n${needs}    role: { name: implementer, agent: { tier: ${b} } }\n`;
+
+  it.each([["gpu", "mac"], ["gpu", "here"], ["here", "gpu"]])("are accepted on different hosts (%s and %s)", async (a, b) => {
+    expect(await errorsOf(two(a, b), tiers)).toBe("");
+  });
+
+  it.each([["here", "here"], ["gpu", "gpu"], ["gpu", "gpu2"]])("are refused on the same one, whatever the cwd (%s and %s)", async (a, b) => {
+    expect(await errorsOf(two(a, b), tiers)).toMatch(OVERLAP);
+    expect(await errorsOf(two(a, b, "    needs: [a]\n"), tiers)).toBe("");
+  });
+});

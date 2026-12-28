@@ -174,6 +174,7 @@ export async function setup(options: { source?: string; autoStart?: boolean; rea
   const local = fakeDaemon("local");
   const remote = fakeDaemon("remote");
   local.add("m");
+  const listHosts = vi.fn(async () => ({ self: { serverId: "srv_local" }, hosts: [] }));
   const client = vi.fn(async (serverId: string) => {
     if (options.reachable === false) throw new Error(`Host ${serverId} is offline`);
     // Like the SDK's: once closed, a client takes no new wait.
@@ -191,7 +192,7 @@ export async function setup(options: { source?: string; autoStart?: boolean; rea
       },
     };
   });
-  const paseo = { ...local.api, hosts: { client, list: async () => ({ self: { serverId: "srv_local" }, hosts: [] }) } };
+  const paseo = { ...local.api, hosts: { client, list: listHosts } };
   const open = async () => {
     const runtime = new Runtime(store, { autoStartAgents: options.autoStart ?? false, remoteRetryMs: 1, pollMs: 60_000 });
     runtimes.push(runtime);
@@ -200,6 +201,6 @@ export async function setup(options: { source?: string; autoStart?: boolean; rea
   };
   const step = () => store.get("run_x")!.steps.work!;
   const settled = (status: string) => vi.waitFor(() => expect(step().status).toBe(status));
-  return { store, origin, push, local, remote, client, open, runtime: await open(), step, settled };
+  return { store, origin, push, local, remote, client, listHosts, open, runtime: await open(), step, settled };
 }
 export const history = (store: RunStore, type: string) => store.get("run_x")!.history.filter((event) => event.type === type).map((event) => event.detail);

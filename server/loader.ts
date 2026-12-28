@@ -2800,7 +2800,8 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
   const groupInfo: Playbook["groups"] = [];
   if (errors.length === 0 && pb.groups) groupInfo.push(...checkGroups(pb.groups, pb.steps.map((raw) => raw.id), finalSteps, err));
   if (errors.length === 0) {
-    // Concurrency rule: two steps that may run together must not both edit files. Main steps
+    // Concurrency rule: two steps that may run together must not both edit files, unless they run on different hosts
+    // (the runtime checks the one host nobody can know here: the plugin's own daemon named by its id). Main steps
     // and after-tasks never run together; after-tasks may run with each other.
     const ancestors = new Map(finalSteps.map((step) => [step.id, ancestorsOf(finalSteps, step.id)]));
     const agents = finalSteps.filter((step) => step.kind === "agent" && step.role && roles[step.role]);
@@ -2810,6 +2811,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
         const b = agents[j]!;
         if (ancestors.get(a.id)!.has(b.id) || ancestors.get(b.id)!.has(a.id)) continue;
         if (Boolean(a.afterTask) !== Boolean(b.afterTask)) continue;
+        if (stepHost(a)?.serverId !== stepHost(b)?.serverId) continue;
         if (!roles[a.role!]!.readonly && !roles[b.role!]!.readonly) {
           err(`steps "${a.id}" and "${b.id}" can run at the same time and both may edit files; make one role readonly or order them with needs`);
         }

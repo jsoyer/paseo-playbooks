@@ -27,6 +27,7 @@ export class StepHosts {
   /** Gives up each connection still opening. */
   private readonly connecting = new Set<(reason: Error) => void>();
   private disposed = false;
+  private ownId: string | null = null;
 
   constructor(private readonly local: () => PaseoApi, private readonly connectTimeoutMs = HOST_CONNECT_TIMEOUT_MS) {}
 
@@ -42,6 +43,12 @@ export class StepHosts {
       if (this.clients.get(host.serverId) === opening) this.clients.delete(host.serverId);
     });
     return opening;
+  }
+
+  /** Whether this id is the plugin's own daemon's. Throws when that cannot be read. */
+  async isOwnDaemon(serverId: string): Promise<boolean> {
+    this.ownId ??= (await this.local().hosts.list()).self.serverId;
+    return this.ownId === serverId;
   }
 
   private connect(serverId: string): Promise<PaseoApi> {

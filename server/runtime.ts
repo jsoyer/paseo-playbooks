@@ -6184,6 +6184,7 @@ export class Runtime {
     if (this.startingSteps.has(startKey)) throw new UserError(`step "${stepId}" is being started right now (the plugin starts ready agent steps by itself)`);
     this.startingSteps.add(startKey);
     try {
+      if (run.playbook.steps.some((candidate) => stepHost(candidate))) await this.guardSharedCheckout(runId, stepId);
       if (isActive(run)) {
         const assertCurrent = () => {
           const current = this.store.get(runId);
@@ -6437,6 +6438,31 @@ export class Runtime {
     if (run.worktree) refuse("the run works in a worktree on the plugin's own disk");
     if (run.playbook.roles[step.role!]!.readonly) refuse(`role "${step.role}" is readonly, and the plugin can only check a local checkout`);
     if (engine.requireReview(run, step.id, nowIso())) refuse("it implements a reviewed plan, whose revision is checked in the local checkout");
+  }
+
+  /**
+   * The loader lets a hosted and a local editing step overlap, since it cannot know which `serverId` is the plugin's own daemon
+   * (ADR 2026-12-28-parallel-steps-across-hosts). Refuses to run this step next to such a one. Of two steps starting at once, the
+   * first in `startingSteps` goes on: the other sees it here.
+   */
+  private async guardSharedCheckout(runId: string, stepId: string): Promise<void> {
+    const run = this.store.get(runId)!;
+    const edits = (step: Step) => step.kind === "agent" && step.role !== undefined && !run.playbook.roles[step.role]?.readonly;
+    const step = engine.stepDef(run, stepId);
+    if (!edits(step)) return;
+    const own = stepHost(step);
+    const starting = [...this.startingSteps];
+    const position = starting.indexOf(`${runId}/${stepId}`);
+    const before = new Set(position < 0 ? starting : starting.slice(0, position));
+    for (const other of run.playbook.steps) {
+      const host = own ?? stepHost(other);
+      if (other.id === stepId || !host || !edits(other) || (own === null) === (stepHost(other) === null)) continue;
+      if (run.steps[other.id]?.status !== "running" && !before.has(`${runId}/${other.id}`)) continue;
+      const isOwn = await this.hosts.isOwnDaemon(host.serverId).catch((error: unknown) => {
+        throw new UserError(`step "${stepId}" cannot start next to "${other.id}": the plugin cannot tell whether host "${host.serverId}" is the plugin's own daemon: ${errorText(error)}`);
+      });
+      if (isOwn) throw new UserError(`steps "${stepId}" and "${other.id}" both may edit files and cannot run together: host "${host.serverId}" is the plugin's own daemon. Start "${stepId}" once "${other.id}" has ended, or order them with needs`);
+    }
   }
 
   /** Agent settings of a step on another host, checked against that host's providers. */
@@ -7616,6 +7642,7 @@ export class Runtime {
     if (engine.requireReview(run, stepId, nowIso(), true)) {
       throw new UserError("Unreviewed implementation instructions. Include them in a fresh plan review.");
     }
+    if (state.status === "reported" && run.playbook.steps.some((candidate) => stepHost(candidate))) await this.guardSharedCheckout(runId, stepId);
     // Before the attempt is reopened: an unreachable host changes nothing.
     const api = await this.hosts.api(attempt.host).catch((error: unknown) => {
       throw new UserError(errorText(error));
