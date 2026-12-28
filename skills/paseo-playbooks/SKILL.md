@@ -175,14 +175,22 @@ tiers:
 
 `role: { name: implementer, agent: { tier: gpu } }` then runs on that host. What changes for such a step:
 
-- Its agent has none of the plugin's tools. It ends its last message with a fenced `json` block (`outcome`, `summary`, `outputs`), which
+- Its agent has none of the plugin's tools. It ends its last message with a fenced `json` block (`outcome`, `summary`, `branch`, `outputs`), which
   the plugin records as its report. If the block is missing or refused, the plugin asks once more, then wakes the manager: read the
   conversation with `read_agent_conversation` and call `complete_step`.
-- Its changes come back through git only: it is told to commit, push a branch and name it. Declare an output for the branch when a
-  later step needs it. The plugin does not fetch the branch or check the push.
+- Its changes come back through git only: it is told to commit, push a branch and name it (`branch`, or `null` when nothing changed).
+  The plugin looks for that branch on the `origin` of the run's own checkout. Missing: it asks once more, then wakes the manager. Not
+  checkable (no `origin`, no access, another repository): the step goes on. `get_run` gives `branch` and
+  `branchCheck: { result: found | missing | unverified, detail?, commit? }`; `unverified` means nobody saw the branch, so check it before
+  relying on it. The plugin does not fetch it. Declare an output for the branch when a later step needs it.
 - A host that is not connected, or stops answering, fails the attempt with a message naming it (the step's `retries` apply). The step
   never runs on the local daemon instead.
-- Nothing on this side answers its permission requests: give the tier a `mode` that does not ask.
+- Its tool permission requests follow the run's `permissions.on_request`, answered on its host. The default, `authorize`, therefore
+  allows them on that machine too, without a human: use `escalate` or `deny` when it needs more care. A gate whose host cannot be reached
+  stays open. Questions and plans are answered by a human in the agent's conversation on its host.
+- The panel opens its conversation on its host, when the app is connected to that host.
+- It may run at the same time as an editing step on another host, or as a local one. If its `serverId` is the plugin's own daemon, the
+  two do not run together: the second start is refused.
 - A model override (`start_step`, `nudge_step`, `restart_run`) keeps the host. Another tier brings its own host, or none.
 - Provider fallback and agent reuse do not apply, and its tokens are not counted.
 
@@ -1308,7 +1316,7 @@ error.
 ### Rules the validator enforces
 
 - no cycles in `needs`; no unknown steps, roles, inputs or outputs
-- two steps that can run at the same time (neither needs the other) must not both be able
+- two steps that can run at the same time on the same host (neither needs the other) must not both be able
   to edit files: make one role `readonly: true` or order them with `needs`
 - prompts use only `inputs`, `run.id`, `run.jobs`, `worktree`, `attempt` and `loop` (after-tasks also `run.status` and
   `run.failure`); inputs only reference ancestors (after-tasks also main steps and `run.*`)
