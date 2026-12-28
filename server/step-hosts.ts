@@ -6,6 +6,8 @@ type PaseoApi = PluginHandlerContext["paseo"];
 /** How long opening a host's client may take before the host counts as unreachable. */
 export const HOST_CONNECT_TIMEOUT_MS = 30_000;
 
+const STOPPING = "the plugin is stopping";
+
 /** A step's host could not be reached. Never answered by using the local daemon instead. */
 export class HostUnreachableError extends Error {
   constructor(readonly serverId: string, cause: unknown) {
@@ -20,13 +22,17 @@ export class HostUnreachableError extends Error {
  */
 export class StepHosts {
   private readonly clients = new Map<string, Promise<PaseoApi>>();
+  /** Clients in use: each is closed once, by `dispose`. */
+  private readonly open = new Set<PaseoApi>();
+  /** Gives up each connection still opening. */
+  private readonly connecting = new Set<(reason: Error) => void>();
   private disposed = false;
 
   constructor(private readonly local: () => PaseoApi, private readonly connectTimeoutMs = HOST_CONNECT_TIMEOUT_MS) {}
 
   async api(host: Pick<StepHost, "serverId"> | null | undefined): Promise<PaseoApi> {
     if (!host) return this.local();
-    if (this.disposed) throw new HostUnreachableError(host.serverId, "the plugin is stopping");
+    if (this.disposed) throw new HostUnreachableError(host.serverId, STOPPING);
     const known = this.clients.get(host.serverId);
     if (known) return known;
     const opening = this.connect(host.serverId);
@@ -38,32 +44,36 @@ export class StepHosts {
     return opening;
   }
 
-  private async connect(serverId: string): Promise<PaseoApi> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let expired = false;
-    try {
-      const opening = Promise.resolve().then(() => this.local().hosts.client(serverId));
-      const deadline = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          expired = true;
-          reject(new Error(`no answer within ${Math.round(this.connectTimeoutMs / 1000)} s`));
-        }, this.connectTimeoutMs);
-      });
-      // A client that arrives after the deadline, or after the plugin stopped, has no owner: close it.
-      void opening.then((client) => (expired || this.disposed ? client.dispose() : undefined)).catch(() => undefined);
-      return await Promise.race([opening, deadline]);
-    } catch (error) {
-      throw new HostUnreachableError(serverId, error);
-    } finally {
-      clearTimeout(timer);
-    }
+  private connect(serverId: string): Promise<PaseoApi> {
+    return new Promise((resolve, reject) => {
+      const settle = () => {
+        clearTimeout(timer);
+        return this.connecting.delete(giveUp);
+      };
+      const giveUp = (reason: unknown) => {
+        if (settle()) reject(new HostUnreachableError(serverId, reason));
+      };
+      const timer = setTimeout(() => giveUp(new Error(`no answer within ${Math.round(this.connectTimeoutMs / 1000)} s`)), this.connectTimeoutMs);
+      this.connecting.add(giveUp);
+      Promise.resolve().then(() => this.local().hosts.client(serverId)).then((client) => {
+        if (settle()) {
+          this.open.add(client);
+          resolve(client);
+          return undefined;
+        }
+        // It came after the deadline, or after the plugin stopped: nobody uses it.
+        return client.dispose().catch(() => undefined);
+      }, giveUp);
+    });
   }
 
-  /** Closes every client; a wait in flight on one of them then fails. */
+  /** Closes every open client (a wait in flight on one of them then fails) and gives up those still connecting, without waiting for them. */
   async dispose(): Promise<void> {
     this.disposed = true;
-    const clients = [...this.clients.values()];
+    for (const giveUp of [...this.connecting]) giveUp(new Error(STOPPING));
+    const clients = [...this.open];
+    this.open.clear();
     this.clients.clear();
-    await Promise.allSettled(clients.map(async (client) => (await client).dispose()));
+    await Promise.allSettled(clients.map((client) => client.dispose()));
   }
 }

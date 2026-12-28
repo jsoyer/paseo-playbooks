@@ -47,6 +47,45 @@ describe("StepHosts", () => {
     await vi.waitFor(() => expect(dispose).toHaveBeenCalled());
   });
 
+  it("stops at once while a host is still connecting", async () => {
+    const { hosts } = setup(() => new Promise(() => undefined));
+    const pending = hosts.api(host).then(() => null, (error: unknown) => error);
+    const stopped = await Promise.race([hosts.dispose().then(() => "stopped"), new Promise((resolve) => setTimeout(() => resolve("still waiting"), 200))]);
+    expect(stopped).toBe("stopped");
+    const error = await pending;
+    expect(error).toBeInstanceOf(HostUnreachableError);
+    expect((error as Error).message).toMatch(/"srv_gpu" cannot be reached: the plugin is stopping/);
+  });
+
+  it("clears the connect deadline when it stops", async () => {
+    vi.useFakeTimers();
+    try {
+      const { hosts } = setup(() => new Promise(() => undefined));
+      const pending = hosts.api(host).catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(1);
+      void hosts.dispose();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+      await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("closes a client that arrives after it stopped exactly once", async () => {
+    const dispose = vi.fn(async () => undefined);
+    let arrive!: (client: unknown) => void;
+    const { hosts } = setup(() => new Promise((resolve) => (arrive = resolve)));
+    const pending = hosts.api(host).catch(() => undefined);
+    await Promise.resolve();
+    void hosts.dispose();
+    arrive({ dispose });
+    await pending;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
   it("reports a daemon with no host support as unreachable instead of running locally", async () => {
     await expect(new StepHosts(() => ({}) as never).api(host)).rejects.toThrow(HostUnreachableError);
   });

@@ -142,7 +142,20 @@ async function setup(options: { source?: string; autoStart?: boolean; reachable?
   local.add("m");
   const client = vi.fn(async (serverId: string) => {
     if (options.reachable === false) throw new Error(`Host ${serverId} is offline`);
-    return remote.api;
+    // Like the SDK's: once closed, a client takes no new wait.
+    let closed = false;
+    const ref = (id: string) => {
+      const agent = remote.api.agents.ref(id);
+      return { ...agent, waitForFinish: () => (closed ? Promise.reject(new Error("Paseo API is disposed")) : agent.waitForFinish()) };
+    };
+    return {
+      ...remote.api,
+      agents: { ...remote.api.agents, ref },
+      dispose: async () => {
+        closed = true;
+        await remote.api.dispose();
+      },
+    };
   });
   const paseo = { ...local.api, hosts: { client, list: async () => ({ self: { serverId: "srv_local" }, hosts: [] }) } };
   const open = async () => {
