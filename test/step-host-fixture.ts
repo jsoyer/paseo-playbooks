@@ -147,7 +147,61 @@ export function fakeDaemon(name: string) {
   return { api, agents, answers, state, opened, create, add, ask, end, drop };
 }
 
-export async function setup(options: { source?: string; autoStart?: boolean; reachable?: boolean; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
+/** What the SDK's client throws once its connection dropped, until it reconnects by itself. */
+export const connectionLost = () => Object.assign(new Error("Transport not connected"), { name: "DaemonConnectionError", code: "DAEMON_CONNECTION_LOST" });
+
+/** One client of a daemon, with its own connection: `cut` drops it for good while the daemon and its other clients go on. */
+function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
+  let broken: (() => Error) | null = null;
+  const waits = new Set<(error: Error) => void>();
+  const check = () => {
+    if (broken) throw broken();
+  };
+  const drop = (error: () => Error) => {
+    broken = error;
+    for (const leave of [...waits]) leave(error());
+  };
+  const ref = (id: string) => {
+    const agent = daemon.api.agents.ref(id);
+    return {
+      ...agent,
+      refresh: async () => (check(), agent.refresh()),
+      send: async (text: string) => (check(), agent.send(text)),
+      waitForFinish: async () => {
+        check();
+        const waiting = daemon.agents.get(id)!.finish;
+        const before = waiting.length;
+        const turn = agent.waitForFinish();
+        const entry = waiting.length > before ? waiting.at(-1)! : null;
+        if (!entry) return turn;
+        return new Promise<Awaited<typeof turn>>((resolve, reject) => {
+          const leave = (error: Error) => {
+            waits.delete(leave);
+            if (waiting.includes(entry)) waiting.splice(waiting.indexOf(entry), 1);
+            reject(error);
+          };
+          waits.add(leave);
+          turn.then(resolve, reject).finally(() => waits.delete(leave));
+        });
+      },
+    };
+  };
+  const create = async (options: Record<string, unknown>) => (check(), daemon.create(options));
+  const { workspaces, providers } = daemon.api;
+  const api = {
+    ...daemon.api,
+    agents: { ...daemon.api.agents, ref },
+    workspaces: { ...workspaces, open: async (input: unknown) => (check(), { ...(await workspaces.open(input)), agents: { create } }) },
+    providers: {
+      listModes: async () => (check(), providers.listModes()),
+      listModels: async (provider: string) => (check(), providers.listModels(provider)),
+    },
+    dispose: vi.fn(async () => drop(() => new Error("Paseo API is disposed"))),
+  };
+  return { api, cut: () => drop(connectionLost) };
+}
+
+export async function setup(options: { source?: string; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; reachable?: boolean; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "step-host-run-"));
   temps.push(dir);
   const git = async (cwd: string, ...args: string[]) => void (await promisify(execFile)("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd }));
@@ -171,30 +225,23 @@ export async function setup(options: { source?: string; autoStart?: boolean; rea
   await store.init();
   const managerless = entry.playbook!.managerMode === "none";
   await store.create(newRun({ id: "run_x", playbook: entry.playbook!, workspaceId: "ws", workspaceDir: dir, projectId: "p", branch: null, managerAgentId: managerless ? "" : "m", inputs: {}, now: new Date().toISOString() }));
+  /** A second run of the same playbook and manager. */
+  const addRun = async (id: string) => void (await store.create(newRun({ id, playbook: entry.playbook!, workspaceId: `ws-${id}`, workspaceDir: dir, projectId: "p", branch: null, managerAgentId: "m", inputs: {}, now: new Date().toISOString() })));
   const local = fakeDaemon("local");
   const remote = fakeDaemon("remote");
   local.add("m");
   const listHosts = vi.fn(async () => ({ self: { serverId: "srv_local" }, hosts: [] }));
+  /** Every client opened, oldest first. */
+  const clients: Array<ReturnType<typeof clientOf>> = [];
   const client = vi.fn(async (serverId: string) => {
     if (options.reachable === false) throw new Error(`Host ${serverId} is offline`);
-    // Like the SDK's: once closed, a client takes no new wait.
-    let closed = false;
-    const ref = (id: string) => {
-      const agent = remote.api.agents.ref(id);
-      return { ...agent, waitForFinish: () => (closed ? Promise.reject(new Error("Paseo API is disposed")) : agent.waitForFinish()) };
-    };
-    return {
-      ...remote.api,
-      agents: { ...remote.api.agents, ref },
-      dispose: async () => {
-        closed = true;
-        await remote.api.dispose();
-      },
-    };
+    const opened = clientOf(remote);
+    clients.push(opened);
+    return opened.api;
   });
   const paseo = { ...local.api, hosts: { client, list: listHosts } };
   const open = async (runs = store) => {
-    const runtime = new Runtime(runs, { autoStartAgents: options.autoStart ?? false, remoteRetryMs: 1, pollMs: 60_000 });
+    const runtime = new Runtime(runs, { autoStartAgents: options.autoStart ?? false, remoteRetryMs: options.retryMs ?? 1, pollMs: 60_000 });
     runtimes.push(runtime);
     await runtime.attach(paseo as never);
     return runtime;
@@ -211,6 +258,6 @@ export async function setup(options: { source?: string; autoStart?: boolean; rea
   };
   const step = () => store.get("run_x")!.steps.work!;
   const settled = (status: string) => vi.waitFor(() => expect(step().status).toBe(status));
-  return { store, origin, push, local, remote, client, listHosts, open, reopen, runtime: await open(), step, settled };
+  return { store, addRun, origin, push, local, remote, client, clients, listHosts, open, reopen, runtime: await open(), step, settled };
 }
 export const history = (store: RunStore, type: string) => store.get("run_x")!.history.filter((event) => event.type === type).map((event) => event.detail);

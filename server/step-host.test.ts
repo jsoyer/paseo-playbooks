@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { block, history, HOST, playbook, REPORT, RESULT, setup } from "../test/step-host-fixture";
+import { block, connectionLost, history, HOST, playbook, REPORT, RESULT, setup } from "../test/step-host-fixture";
 import { restartRun as engineRestart } from "./engine";
 import { runFull } from "./tools";
 
@@ -160,6 +160,88 @@ describe("a host that cannot take the step", () => {
     remote.end("remote-1", null, "timeout");
     await settled("reported");
     expect(step().attempts[0]!.turnEnd).toBe("lost");
+  });
+});
+
+describe("a connection that died while its host came back", () => {
+  /** The first attempt ended; the client it used is dead, and the host takes new ones. */
+  const afterOutage = async () => {
+    const context = await setup({ source: playbook({ retries: 3 }) });
+    const { runtime, remote, clients, settled } = context;
+    await runtime.startStep("m", "run_x", "work", "");
+    remote.end("remote-1", block({ outcome: "failure", summary: "no", outputs: {}, branch: null }));
+    await settled("reported");
+    await runtime.completeStep("m", "run_x", "work", { outcome: "failure" });
+    clients[0]!.cut();
+    return context;
+  };
+
+  it("does not fail a new step: it starts on a new connection", async () => {
+    const { runtime, remote, client, step, settled } = await afterOutage();
+    await runtime.startStep("m", "run_x", "work", "");
+    expect(client).toHaveBeenCalledTimes(2);
+    expect(remote.create).toHaveBeenCalledTimes(2);
+    remote.end("remote-2", block(RESULT));
+    await settled("reported");
+    expect(step().attempts).toHaveLength(2);
+    expect(step().attempts[1]).toMatchObject({ agentId: "remote-2", report: REPORT });
+  });
+
+  it("nor one whose model is checked on the host first", async () => {
+    const { runtime, remote, client } = await afterOutage();
+    await runtime.startStep("m", "run_x", "work", "", { target: "claude/remote-only" });
+    expect(client).toHaveBeenCalledTimes(2);
+    expect(remote.agents.get("remote-2")!.options).toMatchObject({ config: { provider: "claude/remote-only" } });
+  });
+
+  it("does not disturb a step that runs on the old one: its wait moves to the new one", async () => {
+    const { runtime, store, addRun, remote, client, clients, step, settled } = await setup({ retryMs: 100 });
+    await addRun("run_y");
+    await runtime.startStep("m", "run_x", "work", "");
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.finish).toHaveLength(1));
+    clients[0]!.cut();
+    await runtime.startStep("m", "run_y", "work", "");
+    expect(clients[0]!.api.dispose).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.finish).toHaveLength(1));
+    expect(step().status).toBe("running");
+    remote.end("remote-1", block(RESULT));
+    await settled("reported");
+    expect(step().attempts).toHaveLength(1);
+    expect(step().attempts[0]).toMatchObject({ agentId: "remote-1", report: REPORT });
+    expect(store.get("run_y")!.steps.work!.status).toBe("running");
+    expect(client).toHaveBeenCalledTimes(2);
+  });
+
+  it("never creates an agent twice, and names the host when the connection is lost meanwhile", async () => {
+    const { runtime, remote, client, step } = await setup();
+    remote.create.mockImplementation(async () => Promise.reject(connectionLost()));
+    await expect(runtime.startStep("m", "run_x", "work", "")).rejects.toThrow(/attempt 1 failed: Paseo host "srv_gpu" cannot be reached: Transport not connected/);
+    expect(remote.create).toHaveBeenCalledTimes(1);
+    expect(client).toHaveBeenCalledTimes(1);
+    expect(step().attempts).toHaveLength(1);
+  });
+
+  it("says the host cannot be reached when the new connection dies too", async () => {
+    const { runtime, clients, client, local, step } = await afterOutage();
+    const open = client.getMockImplementation()!;
+    client.mockImplementation(async (serverId) => {
+      const api = await open(serverId);
+      clients.at(-1)!.cut();
+      return api;
+    });
+    await expect(runtime.startStep("m", "run_x", "work", "")).rejects.toThrow(/attempt 2 failed: Paseo host "srv_gpu" cannot be reached: Transport not connected/);
+    expect(client).toHaveBeenCalledTimes(2);
+    expect(step().attempts[1]!.report!.summary).not.toMatch(/could not start an agent/);
+    expect(local.create).not.toHaveBeenCalled();
+  });
+
+  it("does not keep a running step from moving to another model", async () => {
+    const { runtime, clients, client, step } = await setup({ retryMs: 1_000 });
+    await runtime.startStep("m", "run_x", "work", "");
+    clients[0]!.cut();
+    await runtime.nudgeStep("run_x", "work", "go on", false, { target: "claude/remote-only" });
+    expect(client).toHaveBeenCalledTimes(2);
+    expect(step().attempts.at(-1)!.agentId).toBe("remote-2");
   });
 });
 

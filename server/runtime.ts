@@ -85,7 +85,7 @@ import { isUnstartedAttempt, stepHost, unstartedAttemptId, type BranchCheck, typ
 import { REMOTE_RESULT_RULE, remoteReportReminder, remoteSilenceReminder, remoteStepSystemPrompt } from "./prompts";
 import { finalAssistantText, parseRemoteResult, type RemoteResult } from "./remote-result";
 import { branchNameProblem } from "./branch-name";
-import { HostUnreachableError, StepHosts } from "./step-hosts";
+import { HostUnreachableError, lostConnection, StepHosts } from "./step-hosts";
 import { appliedPolicy, denyMessage, oneTimeRule, describePermission, describeQuestion, type PermissionRequestLike } from "./permissions";
 import { renderTemplate, templateRefs } from "../shared/vars";
 import { Backoff, describeRemovalError } from "./backoff";
@@ -330,6 +330,13 @@ function violationLine(violation: Violation): string {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Why a host did not do something for a step: it cannot be reached, or it `refused` (what it did not do) and says why. */
+function hostFailure(host: StepHost, refused: string, error: unknown): string {
+  if (error instanceof HostUnreachableError) return error.message;
+  const lost = lostConnection(error);
+  return lost ? new HostUnreachableError(host.serverId, lost).message : `host "${host.serverId}" ${refused}: ${errorText(error)}`;
 }
 
 /** A start refused only because the playbook's `concurrency` slots are taken: a fan-out waits and tries again. */
@@ -6476,8 +6483,8 @@ export class Runtime {
   private async createRemoteStepAgent(run: Run, step: Step, host: StepHost, attemptNo: number, config: AgentConfig) {
     const role = run.playbook.roles[step.role!]!;
     try {
-      const api = await this.hosts.api(host);
-      const workspace = await api.workspaces.open({ cwd: host.cwd });
+      const workspace = await this.hosts.repeatable(host, (api) => api.workspaces.open({ cwd: host.cwd }));
+      // Never repeated: when the connection is lost here, the agent may exist.
       const agent = await workspace.agents.create({
         config: withCodexQuestionGuidance({ ...config, systemPrompt: remoteStepSystemPrompt(run.playbook, step, role, host) }),
         title: `${run.playbook.title} · ${role.title} #${attemptNo}`,
@@ -6486,7 +6493,7 @@ export class Runtime {
       this.remoteAgents.set(agent.id, { host, runId: run.id });
       return agent;
     } catch (error) {
-      throw new RemoteStepError(error instanceof HostUnreachableError ? error.message : `host "${host.serverId}" could not start an agent in ${host.cwd}: ${errorText(error)}`);
+      throw new RemoteStepError(hostFailure(host, `could not start an agent in ${host.cwd}`, error));
     }
   }
 
@@ -6515,7 +6522,7 @@ export class Runtime {
     let target = chosen?.target ?? "";
     let agent: Awaited<ReturnType<Runtime["createRemoteStepAgent"]>>;
     try {
-      const config = await this.remoteStepConfig(run, step, await this.hosts.api(host), chosen);
+      const config = await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, chosen));
       target = config.provider;
       const live = this.store.get(run.id);
       if (!live || !isStepLive(live, stepId) || isPaused(live) || live.steps[stepId]?.status !== "ready") {
@@ -6540,7 +6547,7 @@ export class Runtime {
     try {
       await agent.send(`${started.prompt}\n\n${REMOTE_RESULT_RULE}`);
     } catch (error) {
-      const why = `host "${host.serverId}" did not take the step's prompt: ${errorText(error)}`;
+      const why = hostFailure(host, "did not take the step's prompt", error);
       await this.failRemoteStep(run.id, stepId, agent.id, why);
       throw new RemoteStepError(`step "${stepId}" attempt ${attemptNo} failed: ${why}`);
     }
@@ -6789,14 +6796,16 @@ export class Runtime {
     if (!provider || !model) throw new UserError(`model "${choice.target}": expected provider/model, such as claude/claude-opus-5-5 (see list_providers and list_models)`);
     let listed: Array<{ id: string; aliases?: string[]; thinkingOptions?: Array<{ id: string }> }> = [];
     let problem: string | null = null;
+    let cause: unknown;
     try {
       const result = (await api.providers.listModels(provider as never)) as { models?: typeof listed; error?: string | null };
       listed = result.models ?? [];
       problem = result.error ?? null;
     } catch (error) {
+      cause = error;
       problem = errorText(error);
     }
-    if (listed.length === 0) throw new UserError(`model "${choice.target}": provider "${provider}" lists no models${problem ? ` (${problem})` : ""}; see list_providers`);
+    if (listed.length === 0) throw new UserError(`model "${choice.target}": provider "${provider}" lists no models${problem ? ` (${problem})` : ""}; see list_providers`, { cause });
     const found = listed.find((entry) => entry.id === model || entry.aliases?.includes(model));
     if (!found) throw new UserError(`model "${choice.target}": "${provider}" has no model "${model}". It has: ${listed.map((entry) => entry.id).join(", ")}`);
     if (choice.thinking && (requireThinkingMetadata || found.thinkingOptions) && !found.thinkingOptions?.some((option) => option.id === choice.thinking)) {
@@ -6806,10 +6815,23 @@ export class Runtime {
     return { ...choice, target: `${provider}/${found.id}` };
   }
 
+  /** `checkModel` on the daemon the step runs on. */
+  private async checkModelOn(host: StepHost | null | undefined, choice: ModelChoice): Promise<ModelChoice> {
+    try {
+      return await this.hosts.repeatable(host, (api) => this.checkModel(choice, false, api));
+    } catch (error) {
+      throw error instanceof HostUnreachableError ? new UserError(error.message, { cause: error }) : error;
+    }
+  }
+
   private async checkProviderMode(provider: string, mode: string, api = this.api()): Promise<void> {
-    const listed = await api.providers.listModes(provider as never).catch((error: unknown) => ({ modes: undefined, error: errorText(error) }));
+    let cause: unknown;
+    const listed = await api.providers.listModes(provider as never).catch((error: unknown) => {
+      cause = error;
+      return { modes: undefined, error: errorText(error) };
+    });
     if (!listed.modes?.some((candidate) => candidate.id === mode)) {
-      throw new UserError(`mode "${mode}" is not listed for provider "${provider}"${listed.error ? `: ${listed.error}` : ""}`);
+      throw new UserError(`mode "${mode}" is not listed for provider "${provider}"${listed.error ? `: ${listed.error}` : ""}`, { cause });
     }
   }
 
@@ -7647,7 +7669,7 @@ export class Runtime {
     const api = await this.hosts.api(attempt.host).catch((error: unknown) => {
       throw new UserError(errorText(error));
     });
-    if (model) return this.moveStep(runId, stepId, message, await this.checkModel(model, false, api), attempt);
+    if (model) return this.moveStep(runId, stepId, message, await this.checkModelOn(attempt.host, model), attempt);
     if (state.status === "reported") {
       // The agent works again: its next turn end reports again (after a timeout, its report replaces the timeout failure).
       await this.store.mutate(runId, (current) => {
@@ -7683,7 +7705,7 @@ export class Runtime {
     if (attempt.report) throw new UserError(`step "${stepId}" attempt ${attempt.n} already reported ${attempt.report.outcome}: call complete_step (or nudge_step without model)`);
     const host = attempt.host;
     const config = host
-      ? await this.remoteStepConfig(run, step, await this.hosts.api(host), model)
+      ? await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, model))
       : await this.stepAgentConfig(run, step, isManagerless(run) ? MANAGERLESS_STEP_TOOL_NAMES : STEP_TOOL_NAMES, model);
     const role = run.playbook.roles[step.role]!;
     guardPlanning(this.store.get(runId)!, stepId);
@@ -7763,10 +7785,7 @@ export class Runtime {
     if (model) {
       const kind = run.playbook.steps.find((step) => step.id === stepId);
       if (kind && (kind.kind !== "agent" || !kind.role)) throw new UserError(`step "${stepId}" is not an agent step: model only applies to an agent step`);
-      const api = await this.hosts.api(kind ? stepHost(kind) : null).catch((error: unknown) => {
-        throw new UserError(errorText(error));
-      });
-      model = await this.checkModel(model, false, api);
+      model = await this.checkModelOn(kind && stepHost(kind), model);
     }
     const blocker = restartBlocker(run, stepId);
     if (blocker) throw new UserError(blocker);
