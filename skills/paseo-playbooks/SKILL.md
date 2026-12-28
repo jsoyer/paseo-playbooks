@@ -164,6 +164,32 @@ fields come first, the block's own fields override them, and the layers then mer
 layer leaves unset still comes from a lower layer). An unknown tier is an error. Switching provider is
 one edit of the tiers.
 
+A tier can also say where its agents run: `host: { serverId, cwd }` names another connected Paseo host (`serverId` from
+`list_hosts`) and the absolute path of a checkout there. A step's `role.route` takes the same block, which wins over the tier's:
+
+```yaml
+# defaults/main.yaml
+tiers:
+  gpu: { provider: claude, model: claude-opus-5-5, mode: bypassPermissions, host: { serverId: srv_gpu, cwd: /home/me/repo } }
+```
+
+`role: { name: implementer, agent: { tier: gpu } }` then runs on that host. What changes for such a step:
+
+- Its agent has none of the plugin's tools. It ends its last message with a fenced `json` block (`outcome`, `summary`, `outputs`), which
+  the plugin records as its report. If the block is missing or refused, the plugin asks once more, then wakes the manager: read the
+  conversation with `read_agent_conversation` and call `complete_step`.
+- Its changes come back through git only: it is told to commit, push a branch and name it. Declare an output for the branch when a
+  later step needs it. The plugin does not fetch the branch or check the push.
+- A host that is not connected, or stops answering, fails the attempt with a message naming it (the step's `retries` apply). The step
+  never runs on the local daemon instead.
+- Nothing on this side answers its permission requests: give the tier a `mode` that does not ask.
+- A model override (`start_step`, `nudge_step`, `restart_run`) keeps the host. Another tier brings its own host, or none.
+- Provider fallback and agent reuse do not apply, and its tokens are not counted.
+
+Refused when the playbook loads: a `host` in an inline `agent` block, in a tier with several targets or in `providers.fallback`; and a
+step with a `host` in a playbook with `isolation: { mode: worktree }` or a singleton, with a `readonly` role, after a plan review, with
+`reentry: { reuse_agent: true }` or `pacing: { on_hold: fallback }`. A manager, a gate decider and a Project Playbooks Manager cannot use such a tier.
+
 A tier may also be a list of targets (`provider`, `model`, `mode`, `thinking` each): the first is the
 primary, the rest are fallbacks. When a step agent's turn fails because its provider is out of tokens
 (quota, rate or usage limit, no credits), the plugin restarts the same attempt on the next entry with
@@ -390,6 +416,7 @@ several lines:
 | `role.completion.auto` | List of the step's outcomes the plugin applies itself when the agent reports them (`completion: { auto: [success, merged] }`), as `complete_step` would, then starts the agent and script steps that become ready. The manager is not woken (its inbox gets a line) and must not call `complete_step` for them. Any other outcome, every failure and every `ask` outcome (refused in the list) stays reported and wakes the manager. So does an outcome whose application would end the run, open a gate (a gate step, a loop limit) or make a gate, hand-off or fan-out step ready, and any step of a batch. |
 | `manage.auto_start` | On an agent step (or `manage:` in `defaults/main.yaml`): `false` keeps the step `ready` when it becomes ready, so the Playbook Manager starts it with `start_step` and a brief (and is woken to do so). Default `true`: the plugin starts every ready agent step by itself, with the rendered prompt and inputs and an empty brief. Use `false` for a step that needs the manager's judgment or a brief (for example one that depends on a human's answer in chat). Refused on a script, gate, hand-off or fan-out step. |
 | `manage.notify` | On any step except a gate (or in `defaults`): `true` wakes the manager when the step completes normally, with the outcome and what is ready next. Default `false`: a step that completes normally and whose next step starts by itself does not wake the manager (the run log and the panel show it). Failures, gates, reports needing a decision, stalls, a step waiting for a brief and the end of the run always wake it. |
+| `role.route.host` | `{ serverId, cwd }`: run the step's agent on another connected Paseo host (see the tier's `host` above). |
 | `role.agent` | Step-level agent settings, or `{ tier: <name> }` (a tier of `defaults/main.yaml`) with fields that override it. |
 | `gate.question` | Required: the message shown on the gate. |
 | `gate.decider` | Who decides the gate besides a human in the panel: `{ by: human \| manager \| role, role: <id> }` (default `{ by: human }`). See "Who decides a gate". |
