@@ -1137,7 +1137,7 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
     defineAgentTool({
       name: "read_agent_conversation",
       description:
-        "Read another agent's conversation as plain text, oldest first: what the user asked, what the agent answered, its tool calls (name and status; the input too with includeToolDetail), and its reasoning with includeReasoning. Reads the newest `limit` entries (default 60). When hasOlder is true, pass the returned `before` back to read the entries before them. Read-only; works on any agent of the daemon (a step agent, a manager, a subagent) and on a run's step agents on another host, running or finished. Use it to see what an agent did and whether it is stuck, instead of handing a transcript to a subagent.",
+        "Read another agent's conversation as plain text, oldest first: what the user asked, what the agent answered, its tool calls (name and status; the input too with includeToolDetail), and its reasoning with includeReasoning. Reads the newest `limit` entries (default 60). When hasOlder is true, pass the returned `before` back to read the entries before them. Read-only; works on any agent of the daemon (a step agent, a manager, a subagent), running or finished. Use it to see what an agent did and whether it is stuck, instead of handing a transcript to a subagent.",
       input: z.object({
         agentId: z.string().describe("The agent to read"),
         limit: z.number().int().min(1).max(200).default(60).describe("Timeline entries to read (default 60); streamed messages count several"),

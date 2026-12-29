@@ -88,8 +88,10 @@ const RawTierEntrySchema = z
   .strict();
 /** One target, or an ordered list of targets: the next is used when the previous one is out of tokens. */
 const RawTierSchema = z.union([RawTierEntrySchema, z.array(RawTierEntrySchema).min(1)], {
-  // Without this, a wrong field of either form reads "Invalid input" with no field name.
+  // An entry with a `host` names the wrong field, instead of "Invalid input".
   error: (issue) => {
+    const entries: unknown[] = Array.isArray(issue.input) ? issue.input : [issue.input];
+    if (!entries.some((entry) => typeof entry === "object" && entry !== null && "host" in entry)) return undefined;
     const branches = (issue as { errors?: Array<Array<{ path: PropertyKey[]; message: string }>> }).errors;
     const found = branches?.[Array.isArray(issue.input) ? 1 : 0];
     return found?.length ? found.map((entry) => [entry.path.join("."), entry.message].filter(Boolean).join(": ")).join("; ") : undefined;

@@ -133,6 +133,20 @@ steps:
     expect(await errorsOf(source)).toMatch(/step "work": `host` \(srv_gpu\) cannot implement a reviewed plan/);
   });
 
+  it("a wrong tier is named only when it has a host: without one the text is the one of a plugin without hosts", async () => {
+    const bad = (entry: string) => errorsOf(one("{ name: implementer }"), `tiers:\n  gpu: ${entry}\n`);
+    // Main's texts, word for word.
+    for (const [entry, text] of [
+      ["{ provider: 3 }", "tiers.gpu: Invalid input"],
+      ["{ provider: 3, modle: x }", "tiers.gpu: Invalid input"],
+      ["[{ provider: 3 }, { model: 4, x: 1 }]", "tiers.gpu: Invalid input"],
+      ["claude", "tiers.gpu: Invalid input"],
+      ["{ provider: claude, modle: x }", 'tiers.gpu: Unrecognized key: "modle"'],
+      ["[]", "tiers.gpu: Too small: expected array to have >=1 items"],
+    ]) expect(await bad(entry!)).toBe(`.paseo/playbooks/defaults/main.yaml: ${text}`);
+    expect(await bad("{ provider: 3, host: { serverId: s, cwd: /r } }")).toMatch(/tiers\.gpu: provider: /);
+  });
+
   it("a tier with several targets, and providers.fallback entries", async () => {
     expect(await errorsOf(one("{ name: implementer }"), "tiers:\n  gpu:\n    - { provider: claude, model: m, host: { serverId: s, cwd: /r } }\n    - { provider: codex, model: n }\n")).toMatch(/tiers\.gpu: `host` does not go in a tier with several targets/);
     expect(await errorsOf(one("{ name: implementer }"), "providers: { fallback: [{ provider: claude, model: m, host: { serverId: s, cwd: /r } }] }\n")).toMatch(/providers\.fallback/);

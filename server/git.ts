@@ -6,8 +6,8 @@ import { hostText } from "./host-text";
 
 const run = promisify(execFile);
 
-export async function git(cwd: string, args: string[], options: { timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
-  const { stdout } = await run("git", ["-C", cwd, ...args], { maxBuffer: 16 * 1024 * 1024, ...(options.timeoutMs ? { timeout: options.timeoutMs } : {}), ...(options.env ? { env: options.env } : {}) });
+export async function git(cwd: string, args: string[], options: { timeoutMs?: number } = {}): Promise<string> {
+  const { stdout } = await run("git", ["-C", cwd, ...args], { maxBuffer: 16 * 1024 * 1024, ...(options.timeoutMs ? { timeout: options.timeoutMs } : {}) });
   return stdout;
 }
 

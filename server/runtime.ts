@@ -82,7 +82,7 @@ import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDecid
 import { fullPromptMaterial, stepPromptDelta, type StepPromptMaterial } from "./step-prompt-delta";
 import { askHumanText, choicesOfGate, describeCondition, isDeferred, isTracked, managerQuestionAnswer, needsReview, waitsForHuman } from "../shared/gates";
 import { PERMISSION_POLICY_BY } from "./engine";
-import { isUnstartedAttempt, stepHost, unstartedAttemptId, type BranchCheck, type StepHost } from "../shared/types";
+import { isUnstartedAttempt, stepHost, HOSTED_RUN_VERSION, unstartedAttemptId, type BranchCheck, type StepHost } from "../shared/types";
 import { REMOTE_RESULT_RULE, remoteReportReminder, remoteSilenceReminder, remoteStepSystemPrompt } from "./prompts";
 import { finalAssistantText, finalMessageCut, parseRemoteResult, type RemoteResult } from "./remote-result";
 import { branchNameProblem } from "./branch-name";
@@ -2168,15 +2168,26 @@ export class Runtime {
 
   /** A page of any agent's timeline, newest first when no cursor is given, else the entries before it. */
   async readTimeline(agentId: string, options: { limit: number; before?: { epoch: string; seq: number } }) {
-    const api = await this.hosts.api(this.remoteOf(agentId)?.host).catch((error: unknown) => {
-      throw new UserError(`cannot read agent "${agentId}": ${errorText(error)}`);
-    });
-    const page = await api.agents.ref(agentId)
+    const remote = this.remoteOf(agentId);
+    if (remote) return this.readRemoteTimeline(remote.host, agentId, options);
+    const handle = this.api().agents.ref(agentId);
+    const page = await handle
       .timeline.refetch(options.before ? { direction: "before", cursor: options.before, limit: options.limit } : { direction: "tail", limit: options.limit })
       .catch((error: unknown) => {
         throw new UserError(`cannot read agent "${agentId}": ${error instanceof Error ? error.message : String(error)}`);
       });
     return { entries: page.entries, hasOlder: page.hasOlder, startCursor: page.startCursor };
+  }
+
+  /** `readTimeline` for a step agent on another host. */
+  private async readRemoteTimeline(host: StepHost, agentId: string, options: { limit: number; before?: { epoch: string; seq: number } }) {
+    try {
+      const page = await this.hosts.repeatable(host, (api) => api.agents.ref(agentId).timeline
+        .refetch(options.before ? { direction: "before", cursor: options.before, limit: options.limit } : { direction: "tail", limit: options.limit }));
+      return { entries: page.entries, hasOlder: page.hasOlder, startCursor: page.startCursor };
+    } catch (error) {
+      throw new UserError(`cannot read agent "${agentId}": ${hostText(errorText(error))}`);
+    }
   }
 
   /** A run a tool only reads: any run, whoever manages it. Writes go through ownedRun. */
@@ -4046,13 +4057,19 @@ export class Runtime {
             await this.waitForCheckout(run.id, stepId, error);
             continue;
           }
-          await this.leaveToManager(run.id, stepId, error);
+          // Started by someone else meanwhile: nothing failed.
+          const current = this.store.get(run.id);
+          if (!current || !isActive(current) || isPaused(current) ||
+              current.steps[stepId]?.status !== "ready" || this.startingSteps.has(key)) continue;
+          if (await this.deferWorkspaceStart(run.id, stepId, error)) continue;
+          this.autoStartFailed.set(key, errorText(error));
+          console.error(`[playbooks] could not start "${stepId}" of ${run.id} by itself:`, errorText(error));
         }
       }
     }
   }
 
-  /** The plugin could not start a ready step of a run with a manager: it is tried again when its Workspace is pending, else left to the manager. */
+  /** `startReadyAgents` could not start a step on another host: it is tried again when its Workspace is pending, else left to the manager. */
   private async leaveToManager(runId: string, stepId: string, error: unknown): Promise<void> {
     const key = `${runId}/${stepId}`;
     // Started by someone else meanwhile: nothing failed.
@@ -6101,21 +6118,23 @@ export class Runtime {
     const started: Array<{ stepId: string; agentId: string; attempt: number; target: string; skipped?: string[] }> = [];
     const failed: Array<{ stepId: string; error: string }> = [];
     const run = managerId === "" ? this.store.get(runId)! : this.ownedRun(managerId, runId);
-    const start = async (stepId: string) => {
+    // Steps on another host start beside the others, which do not wait for that host.
+    const elsewhere: Array<Promise<unknown>> = [];
+    for (const stepId of engine.readySteps(run)) {
+      if (engine.stepDef(run, stepId).kind !== "agent") continue;
+      if (stepHost(engine.stepDef(run, stepId))) {
+        elsewhere.push(this.startStep(managerId, runId, stepId, "").then((begun) => void started.push({ stepId, ...begun }), async (error: unknown) => {
+          if (error instanceof SharedCheckoutError) await this.waitForCheckout(runId, stepId, error);
+          else failed.push({ stepId, error: errorText(error) });
+        }));
+        continue;
+      }
       try {
         started.push({ stepId, ...(await this.startStep(managerId, runId, stepId, "")) });
       } catch (error) {
         if (error instanceof SharedCheckoutError) await this.waitForCheckout(runId, stepId, error);
         else failed.push({ stepId, error: errorText(error) });
       }
-    };
-    // Steps on another host start beside the others, which do not wait for that host.
-    const elsewhere: Array<Promise<void>> = [];
-    for (const stepId of engine.readySteps(run)) {
-      const step = engine.stepDef(run, stepId);
-      if (step.kind !== "agent") continue;
-      if (stepHost(step)) elsewhere.push(start(stepId));
-      else await start(stepId);
     }
     await Promise.all(elsewhere);
     return { started, failed };
@@ -6509,8 +6528,20 @@ export class Runtime {
   /** Agent settings of a step on another host, checked against that host's providers. */
   private async remoteStepConfig(run: Run, step: Step, api: PaseoApi, override?: ModelChoice): Promise<AgentConfig> {
     const [primary] = await this.stepCandidates(run, step);
-    const chosen = override ? overrideTarget(primary!, await this.checkModel(override, false, api)) : primary!;
-    return this.configForStepTarget(step, chosen, null, api);
+    return this.onHostChecks(async (failed) => {
+      const chosen = override ? overrideTarget(primary!, await this.checkModel(override, false, api, failed)) : primary!;
+      return this.configForStepTarget(step, chosen, null, api, failed);
+    });
+  }
+
+  /** Runs checks against a host's providers. An error made of a read that failed carries that failure as its cause: the host did not answer, which is not the playbook's fault. */
+  private async onHostChecks<T>(check: (failed: (error: unknown) => void) => Promise<T>): Promise<T> {
+    let cause: unknown;
+    try {
+      return await check((error) => (cause = error));
+    } catch (error) {
+      throw cause !== undefined && error instanceof UserError ? new UserError(error.message, { cause }) : error;
+    }
   }
 
   /** Creates the agent in a workspace opened on the host's `cwd`: top-level there (a parent on another host is not linked), with the run's labels. */
@@ -6609,7 +6640,7 @@ export class Runtime {
   private remoteOf(agentId: string): { host: StepHost; runId: string } | null {
     const known = this.remoteAgents.get(agentId);
     if (known) return known;
-    for (const run of this.store.list()) {
+    for (const run of this.store.hostedRuns()) {
       for (const state of Object.values(run.steps)) {
         for (const attempt of state.attempts) {
           if (attempt.host && (attempt.agentId === agentId || attempt.agents.some((agent) => agent.agentId === agentId))) return { host: attempt.host, runId: run.id };
@@ -7001,47 +7032,42 @@ export class Runtime {
    * A `provider/model` the manager passed (start_step, nudge_step, restart_run): refused unless the
    * provider lists that model (list_models), and a thinking option it does not offer.
    */
-  async checkModel(choice: ModelChoice, requireThinkingMetadata = false, api = this.api()): Promise<ModelChoice> {
+  async checkModel(choice: ModelChoice, requireThinkingMetadata = false, api = this.api(), failed?: (error: unknown) => void): Promise<ModelChoice> {
     const [provider, model] = splitTarget(choice.target.trim());
     if (!provider || !model) throw new UserError(`model "${choice.target}": expected provider/model, such as claude/claude-opus-5-5 (see list_providers and list_models)`);
     let listed: Array<{ id: string; aliases?: string[]; thinkingOptions?: Array<{ id: string }> }> = [];
     let problem: string | null = null;
-    let cause: unknown;
     try {
       const result = (await api.providers.listModels(provider as never)) as { models?: typeof listed; error?: string | null };
       listed = result.models ?? [];
       problem = result.error ?? null;
     } catch (error) {
-      cause = error;
+      failed?.(error);
       problem = errorText(error);
     }
-    if (listed.length === 0) throw new UserError(`model "${choice.target}": provider "${provider}" lists no models${problem ? ` (${problem})` : ""}; see list_providers`, { cause });
+    if (listed.length === 0) throw new UserError(`model "${choice.target}": provider "${provider}" lists no models${problem ? ` (${problem})` : ""}; see list_providers`);
     const found = listed.find((entry) => entry.id === model || entry.aliases?.includes(model));
     if (!found) throw new UserError(`model "${choice.target}": "${provider}" has no model "${model}". It has: ${listed.map((entry) => entry.id).join(", ")}`);
     if (choice.thinking && (requireThinkingMetadata || found.thinkingOptions) && !found.thinkingOptions?.some((option) => option.id === choice.thinking)) {
       throw new UserError(`thinking "${choice.thinking}": ${provider}/${found.id} offers ${found.thinkingOptions?.map((option) => option.id).join(", ") || "no listed thinking options"}`);
     }
-    if (choice.mode) await this.checkProviderMode(provider, choice.mode, api);
+    if (choice.mode) await this.checkProviderMode(provider, choice.mode, api, failed);
     return { ...choice, target: `${provider}/${found.id}` };
   }
 
-  /** `checkModel` on the daemon the step runs on. */
-  private async checkModelOn(host: StepHost | null | undefined, choice: ModelChoice): Promise<ModelChoice> {
+  /** `checkModel` on the host the step runs on. */
+  private async checkModelOn(host: StepHost, choice: ModelChoice): Promise<ModelChoice> {
     try {
-      return await this.hosts.repeatable(host, (api) => this.checkModel(choice, false, api));
+      return await this.hosts.repeatable(host, (api) => this.onHostChecks((failed) => this.checkModel(choice, false, api, failed)));
     } catch (error) {
       throw error instanceof HostUnreachableError ? new UserError(error.message, { cause: error }) : error;
     }
   }
 
-  private async checkProviderMode(provider: string, mode: string, api = this.api()): Promise<void> {
-    let cause: unknown;
-    const listed = await api.providers.listModes(provider as never).catch((error: unknown) => {
-      cause = error;
-      return { modes: undefined, error: errorText(error) };
-    });
+  private async checkProviderMode(provider: string, mode: string, api = this.api(), failed?: (error: unknown) => void): Promise<void> {
+    const listed = await api.providers.listModes(provider as never).catch((error: unknown) => (failed?.(error), { modes: undefined, error: errorText(error) }));
     if (!listed.modes?.some((candidate) => candidate.id === mode)) {
-      throw new UserError(`mode "${mode}" is not listed for provider "${provider}"${listed.error ? `: ${listed.error}` : ""}`, { cause });
+      throw new UserError(`mode "${mode}" is not listed for provider "${provider}"${listed.error ? `: ${listed.error}` : ""}`);
     }
   }
 
@@ -7069,17 +7095,25 @@ export class Runtime {
         notes?.push(text);
       }
     }
-    if (override) chosen = overrideTarget(candidates[0]!, override);
+    if (override) {
+      // The manager's model: the step's mode and thinking carry over only on the same provider.
+      const [provider, id] = splitTarget(override.target);
+      const base = inheritTarget({ ...candidates[0]!.target, provider: candidates[0]!.provider }, provider, id);
+      chosen = {
+        target: { ...base, ...(override.thinking ? { thinking: override.thinking } : {}), ...(override.mode ? { mode: override.mode } : {}) },
+        provider, model: id, explicitMode: false,
+      };
+    }
     return this.configForStepTarget(step, chosen, tools);
   }
 
   /** `tools: null`: an agent on another host, which has none of the plugin's tools to pre-approve. */
-  private async configForStepTarget(step: Pick<Step, "id" | "route">, { target, provider, model, explicitMode }: { target: AgentTarget; provider: string; model: string | undefined; explicitMode?: boolean }, tools: string[] | null, api = this.api()) {
+  private async configForStepTarget(step: Pick<Step, "id" | "route">, { target, provider, model, explicitMode }: { target: AgentTarget; provider: string; model: string | undefined; explicitMode?: boolean }, tools: string[] | null, api = this.api(), failed?: (error: unknown) => void) {
     if (!model) throw new UserError(`step "${step.id}": no model for provider "${provider}"; set agent.model in the playbook`);
     if (step.route?.require_mode && !target.mode) {
       throw new UserError(`step "${step.id}" requires an explicit mode for "${provider}/${model}" (role.route.require_mode)`);
     }
-    if (target.mode && (explicitMode || step.route?.require_mode)) await this.checkProviderMode(provider, target.mode, api);
+    if (target.mode && (explicitMode || step.route?.require_mode)) await this.checkProviderMode(provider, target.mode, api, failed);
     const config: AgentConfig = { provider: `${provider}/${model}` };
     if (target.mode) config.modeId = target.mode;
     if (target.thinking) config.thinkingOptionId = target.thinking;
@@ -7860,19 +7894,9 @@ export class Runtime {
     await this.admitQueued(runId);
   }
 
-  /** Sends a follow-up to the current attempt's agent, in the same conversation. While paused, only a human may. */
-  async nudgeStep(runId: string, stepId: string, message: string, byHuman = false, model?: ModelChoice): Promise<{ agentId: string; target: string } | void> {
-    if (!this.store.get(runId)?.playbook.steps.some((step) => stepHost(step))) return this.nudgeStepNow(runId, stepId, message, byHuman, model);
-    const claim = this.claimCheckout(`${runId}/${stepId}`);
-    try {
-      return await this.nudgeStepNow(runId, stepId, message, byHuman, model, claim);
-    } finally {
-      this.releaseCheckout(claim);
-    }
-  }
-
-  /** `claim`: only in a run with a hosted step. */
-  private async nudgeStepNow(runId: string, stepId: string, message: string, byHuman: boolean, model?: ModelChoice, claim?: { key: string }): Promise<{ agentId: string; target: string } | void> {
+  /** Sends a follow-up to the current attempt's agent, in the same conversation. While paused, only a human may. `claimed`: called by `nudgeBesideHosts`. */
+  async nudgeStep(runId: string, stepId: string, message: string, byHuman = false, model?: ModelChoice, claimed = false): Promise<{ agentId: string; target: string } | void> {
+    if (!claimed && this.store.get(runId)?.version === HOSTED_RUN_VERSION) return this.nudgeBesideHosts(runId, stepId, message, byHuman, model);
     const run = this.store.get(runId);
     if (!run) throw new UserError(`unknown run "${runId}"`);
     guardPlanning(run, stepId);
@@ -7880,26 +7904,12 @@ export class Runtime {
     const state = run.steps[stepId];
     const attempt = state?.attempts.at(-1);
     if (!state || !attempt) throw new UserError(`step "${stepId}" has no attempt to nudge`);
-    if (isUnstartedAttempt(attempt.agentId)) throw new UserError(`step "${stepId}" has no agent to nudge: it could not start on its host. Apply its failure with complete_step`);
     if (isAgentlessAttempt(attempt.agentId)) throw new UserError(`step "${stepId}" is a ${isScriptAttempt(attempt.agentId) ? "script" : isFanoutAttempt(attempt.agentId) ? "fan-out" : "hand-off"} step: there is no agent to nudge`);
     if (!isStepLive(run, stepId)) throw new UserError(`step "${stepId}" can no longer change: run ${run.id} is ${run.status}`);
     if (engine.requireReview(run, stepId, nowIso(), true)) {
       throw new UserError("Unreviewed implementation instructions. Include them in a fresh plan review.");
     }
-    if (claim && state.status === "reported") await this.guardSharedCheckout(runId, stepId, claim, `Nudge "${stepId}"`);
-    // Before the attempt is reopened: an unreachable host changes nothing.
-    const api = await this.hosts.api(attempt.host).catch((error: unknown) => {
-      throw new UserError(errorText(error));
-    });
-    if (attempt.host) {
-      while (this.remoteEnds.has(attempt.agentId)) await this.remoteEnds.get(attempt.agentId);
-      const live = this.store.get(runId)?.steps[stepId];
-      const last = live?.attempts.at(-1);
-      // Its turn was recorded meanwhile: the nudge applies to what the step is now.
-      if (live?.status !== state.status || last?.n !== attempt.n || last.agentId !== attempt.agentId) return this.nudgeStepNow(runId, stepId, message, byHuman, model, claim);
-    }
-    if (model) return this.moveStep(runId, stepId, message, await this.checkModelOn(attempt.host, model), attempt);
-    const reopened = state.status === "reported" ? structuredClone(attempt) : null;
+    if (model) return this.moveStep(runId, stepId, message, await this.checkModel(model), attempt);
     if (state.status === "reported") {
       // The agent works again: its next turn end reports again (after a timeout, its report replaces the timeout failure).
       await this.store.mutate(runId, (current) => {
@@ -7915,23 +7925,65 @@ export class Runtime {
     }
     engine.requireReview(this.store.get(runId)!, stepId, nowIso(), true);
     this.guardDispatch(runId, stepId, attempt.agentId, attempt.n);
-    if (attempt.host) {
-      try {
-        await this.sendRemote(attempt.agentId, () => api.agents.ref(attempt.agentId).send(`${message}\n\n${REMOTE_RESULT_RULE}`, { activeTurnBehavior: "steer" }));
-      } catch (error) {
-        // The message surely never left: the step is what it was.
-        if (reopened && neverSent(error)) {
-          await this.store.mutate(runId, (current) => engine.closeAttemptAgain(current, stepId, reopened, "the message could not be sent", nowIso()));
-          this.clearTimeout(attempt.agentId);
-        }
-        throw new UserError(hostFailure(attempt.host, "did not take the message", error));
-      } finally {
-        // Also after an error that does not tell whether the message arrived. Ends by itself when the step does not run.
-        this.watchRemoteStep(runId, stepId, attempt.agentId);
-      }
-      return;
+    await this.api().agents.ref(attempt.agentId).send(message, { activeTurnBehavior: "steer" });
+  }
+
+  /** `nudgeStep` in a run with a step on another host: this step may be the one, or may share a checkout with it. */
+  private async nudgeBesideHosts(runId: string, stepId: string, message: string, byHuman: boolean, model?: ModelChoice): Promise<{ agentId: string; target: string } | void> {
+    const claim = this.claimCheckout(`${runId}/${stepId}`);
+    try {
+      const run = this.store.get(runId)!;
+      const state = run.steps[stepId];
+      if (state?.status === "reported" && isStepLive(run, stepId)) await this.guardSharedCheckout(runId, stepId, claim, `Nudge "${stepId}"`);
+      if (state?.attempts.at(-1)?.host) return await this.nudgeRemoteStep(runId, stepId, message, byHuman, model);
+      return await this.nudgeStep(runId, stepId, message, byHuman, model, true);
+    } finally {
+      this.releaseCheckout(claim);
     }
-    await api.agents.ref(attempt.agentId).send(message, { activeTurnBehavior: "steer" });
+  }
+
+  /** `nudgeStep` for a step on another host. */
+  private async nudgeRemoteStep(runId: string, stepId: string, message: string, byHuman: boolean, model?: ModelChoice): Promise<{ agentId: string; target: string } | void> {
+    const run = this.store.get(runId)!;
+    if (!byHuman && isPaused(run)) throw new UserError(`run ${run.id} is paused by a human: wait until it is resumed. End your turn.`);
+    const state = run.steps[stepId]!;
+    const attempt = state.attempts.at(-1)!;
+    const host = attempt.host!;
+    if (isUnstartedAttempt(attempt.agentId)) throw new UserError(`step "${stepId}" has no agent to nudge: it could not start on its host. Apply its failure with complete_step`);
+    if (!isStepLive(run, stepId)) throw new UserError(`step "${stepId}" can no longer change: run ${run.id} is ${run.status}`);
+    // Before the attempt is reopened: an unreachable host changes nothing.
+    const api = await this.hosts.api(host).catch((error: unknown) => {
+      throw new UserError(errorText(error));
+    });
+    while (this.remoteEnds.has(attempt.agentId)) await this.remoteEnds.get(attempt.agentId);
+    const live = this.store.get(runId)?.steps[stepId];
+    const last = live?.attempts.at(-1);
+    // Its turn was recorded meanwhile: the nudge applies to what the step is now.
+    if (live?.status !== state.status || last?.n !== attempt.n || last.agentId !== attempt.agentId) return this.nudgeRemoteStep(runId, stepId, message, byHuman, model);
+    if (model) return this.moveRemoteStep(runId, stepId, message, await this.checkModelOn(host, model), attempt);
+    const before = state.status === "reported" ? structuredClone(attempt) : null;
+    if (before) {
+      // The agent works again: its next turn end reports again (after a timeout, its report replaces the timeout failure).
+      await this.store.mutate(runId, (current) => engine.reopenAttempt(current, stepId, nowIso()));
+      this.armTimeout(this.store.get(runId)!, stepId);
+    } else if (state.status !== "running") {
+      const ask = run.gates.find((gate) => gate.kind === "ask" && gate.stepId === stepId && gate.status === "pending");
+      if (ask) throw new UserError(`step "${stepId}" asks (${ask.id}): answer it through its ask with resume, never with nudge_step`);
+      throw new UserError(`step "${stepId}" is ${state.status}; only a running or reported step can be nudged`);
+    }
+    try {
+      await this.sendRemote(attempt.agentId, () => api.agents.ref(attempt.agentId).send(`${message}\n\n${REMOTE_RESULT_RULE}`, { activeTurnBehavior: "steer" }));
+    } catch (error) {
+      // The message surely never left: the step is what it was.
+      if (before && neverSent(error)) {
+        await this.store.mutate(runId, (current) => engine.closeAttemptAgain(current, stepId, before, "the message could not be sent", nowIso()));
+        this.clearTimeout(attempt.agentId);
+      }
+      throw new UserError(hostFailure(host, "did not take the message", error));
+    } finally {
+      // Also after an error that does not tell whether the message arrived. Ends by itself when the step does not run.
+      this.watchRemoteStep(runId, stepId, attempt.agentId);
+    }
   }
 
   /**
@@ -7948,44 +8000,62 @@ export class Runtime {
     if (run.planningOnly && (attempt?.n !== previous.n || attempt.agentId !== previous.agentId)) throw new UserError("Planning only: stale model move");
     if (state.status !== "running" && state.status !== "reported") throw new UserError(`step "${stepId}" is ${state.status}; only a running or reported step can move to another model (start_step takes model too)`);
     if (attempt.report) throw new UserError(`step "${stepId}" attempt ${attempt.n} already reported ${attempt.report.outcome}: call complete_step (or nudge_step without model)`);
-    const host = attempt.host;
-    const config = host
-      ? await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, model))
-      : await this.stepAgentConfig(run, step, isManagerless(run) ? MANAGERLESS_STEP_TOOL_NAMES : STEP_TOOL_NAMES, model);
+    const config = await this.stepAgentConfig(run, step, isManagerless(run) ? MANAGERLESS_STEP_TOOL_NAMES : STEP_TOOL_NAMES, model);
     const role = run.playbook.roles[step.role]!;
     guardPlanning(this.store.get(runId)!, stepId);
-    const agent = host
-      ? await this.createRemoteStepAgent(run, step, host, attempt.n, config)
-      : await this.createStepAgent(run, stepId, attempt.n,
-        withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, run) }),
-        `${run.playbook.title} · ${role.title} #${attempt.n}`);
+    const agent = await this.createStepAgent(run, stepId, attempt.n,
+      withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, run) }),
+      `${run.playbook.title} · ${role.title} #${attempt.n}`);
     const oldAgent = attempt.agentId;
     await this.replaceAttemptAgent(runId, stepId, attempt, agent.id, current => {
       engine.moveAttempt(current, stepId, { agentId: agent.id, target: config.provider ?? "", now: nowIso() });
     });
-    const handover = `A previous agent of this attempt (agent ${oldAgent}, on ${attempt.target || "another model"}) stopped before reporting; you take over on ${config.provider}. Check what it already did (git log, git status, the PRs) before redoing work.${host ? "" : " Its conversation can be read with read_agent_conversation."}`;
-    const prompt = [attempt.prompt, handover, message.trim() ? `Message from the Playbook Manager:\n${message.trim()}` : "", host ? REMOTE_RESULT_RULE : ""].filter(Boolean).join("\n\n");
+    const handover = `A previous agent of this attempt (agent ${oldAgent}, on ${attempt.target || "another model"}) stopped before reporting; you take over on ${config.provider}. Check what it already did (git log, git status, the PRs) before redoing work. Its conversation can be read with read_agent_conversation.`;
+    const prompt = [attempt.prompt, handover, message.trim() ? `Message from the Playbook Manager:\n${message.trim()}` : ""].filter(Boolean).join("\n\n");
     engine.requireReview(this.store.get(runId)!, stepId, nowIso(), true);
     this.guardDispatch(runId, stepId, agent.id, attempt.n);
-    if (host) {
-      await this.quietRemoteAgents(runId, stepId, [{ agentId: oldAgent, host }]);
-      await this.archiveStepAgent(oldAgent);
-      try {
-        await agent.send(withPreamble(prompt, this.store.get(runId)!));
-      } catch (error) {
-        const why = hostFailure(host, "did not take the step's prompt", error);
-        if (neverSent(error)) await this.failRemoteStep(runId, stepId, agent.id, why);
-        throw new UserError(`step "${stepId}" attempt ${attempt.n}, moved to ${config.provider}: ${why}`);
-      } finally {
-        this.armTimeout(this.store.get(runId)!, stepId);
-        this.watchRemoteStep(runId, stepId, agent.id);
-      }
-      return { agentId: agent.id, target: config.provider ?? "" };
-    }
     await agent.send(withPreamble(prompt, this.store.get(runId)!));
     this.armTimeout(this.store.get(runId)!, stepId);
     if (oldAgent !== agent.id) await this.archiveStepAgent(oldAgent);
     return { agentId: agent.id, target: config.provider ?? "" };
+  }
+
+  /** `moveStep` for a step on another host: the new agent runs there too. */
+  private async moveRemoteStep(runId: string, stepId: string, message: string, model: ModelChoice, previous: Attempt): Promise<{ agentId: string; target: string }> {
+    const run = this.store.get(runId)!;
+    const step = engine.stepDef(run, stepId);
+    const state = run.steps[stepId]!;
+    const attempt = state.attempts.at(-1)!;
+    if (state.status !== "running" && state.status !== "reported") throw new UserError(`step "${stepId}" is ${state.status}; only a running or reported step can move to another model (start_step takes model too)`);
+    if (attempt.n !== previous.n || attempt.agentId !== previous.agentId) throw new UserError(`step "${stepId}" changed meanwhile: look at it again`);
+    if (attempt.report) throw new UserError(`step "${stepId}" attempt ${attempt.n} already reported ${attempt.report.outcome}: call complete_step (or nudge_step without model)`);
+    const host = attempt.host!;
+    const config = await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, model));
+    const agent = await this.createRemoteStepAgent(run, step, host, attempt.n, config);
+    const oldAgent = attempt.agentId;
+    await this.replaceAttemptAgent(runId, stepId, attempt, agent.id, current => {
+      engine.moveAttempt(current, stepId, { agentId: agent.id, target: config.provider ?? "", now: nowIso() });
+    });
+    const handover = `A previous agent of this attempt (agent ${oldAgent}, on ${attempt.target || "another model"}) stopped before reporting; you take over on ${config.provider}. Check what it already did (git log, git status, the PRs) before redoing work.`;
+    await this.takeOverRemoteStep(runId, stepId, host, oldAgent, agent, [attempt.prompt, handover, message.trim() ? `Message from the Playbook Manager:\n${message.trim()}` : "", REMOTE_RESULT_RULE].filter(Boolean).join("\n\n"));
+    return { agentId: agent.id, target: config.provider ?? "" };
+  }
+
+  /** The agent that already replaced `oldAgent` in the attempt gets its prompt, once the old one stopped. */
+  private async takeOverRemoteStep(runId: string, stepId: string, host: StepHost, oldAgent: string, agent: { id: string; send(text: string): Promise<unknown> }, prompt: string): Promise<void> {
+    const { n, target } = this.store.get(runId)!.steps[stepId]!.attempts.at(-1)!;
+    await this.quietRemoteAgents(runId, stepId, [{ agentId: oldAgent, host }]);
+    await this.stopRemoteAgent(oldAgent, { host, runId }, true);
+    try {
+      await agent.send(prompt);
+    } catch (error) {
+      const why = hostFailure(host, "did not take the step's prompt", error);
+      if (neverSent(error)) await this.failRemoteStep(runId, stepId, agent.id, why);
+      throw new UserError(`step "${stepId}" attempt ${n}, moved to ${target}: ${why}`);
+    } finally {
+      this.armTimeout(this.store.get(runId)!, stepId);
+      this.watchRemoteStep(runId, stepId, agent.id);
+    }
   }
 
   /**
@@ -8044,7 +8114,8 @@ export class Runtime {
     if (model) {
       const kind = run.playbook.steps.find((step) => step.id === stepId);
       if (kind && (kind.kind !== "agent" || !kind.role)) throw new UserError(`step "${stepId}" is not an agent step: model only applies to an agent step`);
-      model = await this.checkModelOn(kind && stepHost(kind), model);
+      const host = kind && stepHost(kind);
+      model = host ? await this.checkModelOn(host, model) : await this.checkModel(model);
     }
     const blocker = restartBlocker(run, stepId);
     if (blocker) throw new UserError(blocker);
@@ -8681,11 +8752,11 @@ export class Runtime {
     let lastMessage: string | null = null;
     let outOfTokens = false;
     const providerTurn = turnEnd === "completed" || turnEnd === "failed" || turnEnd === "canceled";
-    // The plugin wrote this failure because the host is out of reach: there is no conversation to read.
-    const unreachable = found.attempt.host !== undefined && turnEnd === "failed" && found.attempt.report !== null;
-    const page = !safetyDiagnostic && !unreachable && (providerTurn || !found.attempt.report)
-      ? (await (found.attempt.host ? await this.hosts.api(found.attempt.host).catch(() => null) : this.api())?.agents.ref(agentId).timeline?.refetch({ direction: "tail", limit: 30 }).catch(() => null)) ?? null
-      : null;
+    const wanted = !safetyDiagnostic && (providerTurn || !found.attempt.report);
+    const page = !wanted ? null : found.attempt.host
+      // The plugin wrote a failure because the host is out of reach: there is no conversation to read.
+      ? turnEnd === "failed" && found.attempt.report ? null : await this.readRemoteTimeline(found.attempt.host, agentId, { limit: 30 }).catch(() => null)
+      : (await this.api().agents.ref(agentId).timeline?.refetch({ direction: "tail", limit: 30 }).catch(() => null)) ?? null;
     const safetyStop = safetyDiagnostic || (providerTurn && page !== null && hasProviderSafetyStop(page.entries as never));
     if (!found.attempt.report && !safetyStop) {
       lastMessage = page ? lastAssistantText(page.entries as never) : null;
@@ -8696,7 +8767,9 @@ export class Runtime {
       if (outOfTokens && !isPaused(run)) {
         if (await this.failOverStep(runId, found.stepId, agentId, reason ?? "", { canWait, attemptNo: found.attempt.n })) return;
       }
-      if (turnEnd === "completed" && !outOfTokens && !found.attempt.reminded && !isPaused(run) && (await this.remindToReport(runId, found.stepId, agentId, found.attempt.n, remoteProblem ?? undefined))) return;
+      if (turnEnd === "completed" && !outOfTokens && !found.attempt.reminded && !isPaused(run) && (await (found.attempt.host
+        ? this.remindRemoteStep(runId, found.stepId, agentId, found.attempt.n, remoteProblem ?? undefined)
+        : this.remindToReport(runId, found.stepId, agentId, found.attempt.n)))) return;
     }
     const violation = await this.checkoutViolation(run, found.attempt);
     const ended = await this.store.mutate(runId, (current) => {
@@ -8884,33 +8957,43 @@ export class Runtime {
    * plugin reload during a long turn makes report_step_result "not found" until the agent's next
    * prompt reopens the session; this prompt is that reopening. Returns false if it could not be sent.
    */
-  private async remindToReport(runId: string, stepId: string, agentId: string, attemptNo: number, problem = "it has no result"): Promise<boolean> {
-    const host = this.store.get(runId)?.steps[stepId]?.attempts.at(-1)?.host;
-    // Its conversation was read over the network: the run may have been canceled or paused since.
-    const waits = () => {
-      const current = this.store.get(runId);
-      return current !== undefined && isActive(current) && !isPaused(current) && this.remoteAttempt(runId, stepId, agentId) !== null;
-    };
-    if (host && !waits()) return false;
+  private async remindToReport(runId: string, stepId: string, agentId: string, attemptNo: number): Promise<boolean> {
     await this.store.mutate(runId, (current) => {
       if (current.planningOnly && current.steps[stepId]?.attempts.at(-1)?.n !== attemptNo) return;
       current.steps[stepId]!.attempts.at(-1)!.reminded = true;
     });
     try {
       this.guardDispatch(runId, stepId, agentId, attemptNo);
-      if (host) {
-        const agent = (await this.hosts.api(host)).agents.ref(agentId);
-        await this.sendStepContinuation(runId, stepId, agentId, async () => {
-          if (!waits()) throw new Error("the run was canceled or paused");
-          await agent.send(remoteReportReminder(stepId, problem));
-        });
-      } else await this.sendStepContinuation(runId, stepId, agentId, () => this.api().agents.ref(agentId).send(reportReminder(stepId)));
+      await this.sendStepContinuation(runId, stepId, agentId, () => this.api().agents.ref(agentId).send(reportReminder(stepId)));
     } catch (error) {
       console.error(`[playbooks] could not remind step "${stepId}" of ${runId} to report:`, errorText(error));
       return false;
     }
     this.armTimeout(this.store.get(runId)!, stepId);
-    if (host) this.watchRemoteStep(runId, stepId, agentId);
+    return true;
+  }
+
+  /** `remindToReport` for a step on another host, told what was wrong with its result. */
+  private async remindRemoteStep(runId: string, stepId: string, agentId: string, attemptNo: number, problem = "it has no result"): Promise<boolean> {
+    // Its conversation was read over the network: the run may have been canceled or paused since.
+    const waiting = () => {
+      const run = this.store.get(runId);
+      const attempt = run && isActive(run) && !isPaused(run) ? this.remoteAttempt(runId, stepId, agentId) : null;
+      return attempt?.n === attemptNo ? attempt : null;
+    };
+    const host = waiting()?.host;
+    if (!host) return false;
+    await this.store.mutate(runId, (current) => void (current.steps[stepId]!.attempts.at(-1)!.reminded = true));
+    try {
+      const agent = (await this.hosts.api(host)).agents.ref(agentId);
+      if (!waiting()) return false;
+      await agent.send(remoteReportReminder(stepId, problem));
+    } catch (error) {
+      console.error(`[playbooks] could not remind step "${stepId}" of ${runId} to report on its host:`, hostText(errorText(error)));
+      return false;
+    }
+    this.armTimeout(this.store.get(runId)!, stepId);
+    this.watchRemoteStep(runId, stepId, agentId);
     return true;
   }
 
@@ -9240,8 +9323,63 @@ export class Runtime {
     const run = this.store.get(runId);
     const attempt = run?.steps[stepId]?.attempts.at(-1);
     if (!run || isManagerless(run) || attempt?.agentId !== agentId || attempt.silenceReminded || run.steps[stepId]!.status !== "running") return;
+    if (attempt.host) return this.checkRemoteSilence(runId, stepId, agentId);
     const step = engine.stepDef(run, stepId);
-    const api = attempt.host ? await this.hosts.api(attempt.host).catch(() => null) : this.api();
+    const snapshot = await this.api().agents.ref(agentId).refresh().catch(() => null);
+    // An agent that is not running has ended its turn: the turn-end hook handles it.
+    if (!snapshot || snapshot.agent.status !== "running") return;
+    const now = Date.now();
+    const windowStart = Date.parse(attempt.reopenedAt ?? attempt.startedAt);
+    // The newest timeline entry (a message, a tool call) is the agent's last activity.
+    const page = await this.api().agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1 }).catch(() => null);
+    const lastActivity = Date.parse((page?.entries.at(-1) as { timestamp?: string } | undefined)?.timestamp ?? "");
+    const activeAt = Math.max(windowStart, Number.isNaN(lastActivity) ? windowStart : lastActivity);
+    const due = silenceDue(step, attempt, activeAt);
+    if (due === null) return;
+    if (due > now) {
+      this.armWatch(run, stepId, activeAt);
+      return;
+    }
+    // A paused run sends nothing: look again in a minute.
+    if (isPaused(run)) {
+      this.armWatch(run, stepId, activeAt, now + 60_000);
+      return;
+    }
+    const timeoutMs = attemptTimeoutMs(step, attempt);
+    const deadline = timeoutMs ? windowStart + timeoutMs : null;
+    // Past its timeout: the timeout ends the step.
+    if (deadline !== null && now >= deadline) return;
+    const silentMin = Math.round((now - activeAt) / 60_000);
+    const leftMin = deadline !== null && deadline - now <= timeoutLead(timeoutMs!) ? Math.max(1, Math.round((deadline - now) / 60_000)) : null;
+    const marked = await this.store.mutate(runId, (current) => {
+      const last = current.steps[stepId]!.attempts.at(-1)!;
+      if (last.n !== attempt.n || last.agentId !== agentId || last.silenceReminded || current.steps[stepId]!.status !== "running") return false;
+      last.silenceReminded = true;
+      return true;
+    });
+    if (!marked) return;
+    try {
+      this.guardDispatch(runId, stepId, agentId, attempt.n);
+      await this.sendStepContinuation(runId, stepId, agentId, () => this.api().agents.ref(agentId).send(silenceReminder(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" }));
+    } catch (error) {
+      console.error(`[playbooks] could not remind silent step "${stepId}" of ${runId}:`, errorText(error));
+      return;
+    }
+    const why = leftMin !== null ? `its timeout fires in about ${leftMin} min` : `it has shown no activity for ${silentMin} min`;
+    await this.enqueue(runId, [
+      `step "${stepId}" attempt ${attempt.n} is still running and ${why}. The plugin asked it to report, or say what it is waiting for. Nothing to do now: you are woken when its turn ends.`,
+    ]);
+    await this.deliver(runId);
+  }
+
+  /** `checkSilence` for a step on another host. */
+  private async checkRemoteSilence(runId: string, stepId: string, agentId: string): Promise<void> {
+    const run = this.store.get(runId);
+    const attempt = run?.steps[stepId]?.attempts.at(-1);
+    if (!run || isManagerless(run) || attempt?.agentId !== agentId || attempt.silenceReminded || run.steps[stepId]!.status !== "running") return;
+    const step = engine.stepDef(run, stepId);
+    if (!attempt.host) return;
+    const api = await this.hosts.api(attempt.host).catch(() => null);
     if (!api) return;
     const snapshot = await api.agents.ref(agentId).refresh().catch(() => null);
     // An agent that is not running has ended its turn: the turn-end hook handles it.
@@ -9277,12 +9415,9 @@ export class Runtime {
     });
     if (!marked) return;
     try {
-      this.guardDispatch(runId, stepId, agentId, attempt.n);
-      await this.sendStepContinuation(runId, stepId, agentId, async () => {
-        if (!attempt.host) return api.agents.ref(agentId).send(silenceReminder(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" });
-        if (this.remoteEnds.has(agentId) || !this.remoteAttempt(runId, stepId, agentId)) throw new Error("its turn just ended");
-        return this.sendRemote(agentId, () => api.agents.ref(agentId).send(remoteSilenceReminder(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" }));
-      });
+      // Its turn may have ended while the host was read: a prompt would start another one.
+      if (this.remoteEnds.has(agentId) || !this.remoteAttempt(runId, stepId, agentId)) return;
+      await this.sendRemote(agentId, () => api.agents.ref(agentId).send(remoteSilenceReminder(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" }));
     } catch (error) {
       console.error(`[playbooks] could not remind silent step "${stepId}" of ${runId}:`, errorText(error));
       return;
