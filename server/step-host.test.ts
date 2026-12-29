@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { block, connectionLost, history, HOST, playbook, REPORT, RESULT, setup } from "../test/step-host-fixture";
+import { CreationClient } from "../node_modules/@getpaseo/client/dist/creation/index.js";
 import { restartRun as engineRestart } from "./engine";
 import { runFull } from "./tools";
 
@@ -160,6 +161,87 @@ describe("a host that cannot take the step", () => {
     remote.end("remote-1", null, "timeout");
     await settled("reported");
     expect(step().attempts[0]!.turnEnd).toBe("lost");
+  });
+});
+
+describe("a connection lost while the agent is created", () => {
+  /** The create call of the real SDK client: on a lost connection it does not reject, it waits for the next one. */
+  const realCreate = () => {
+    const creations = new CreationClient({
+      supports: () => true, requestId: () => "req-1", observe: () => () => undefined,
+      request: async () => Promise.reject(connectionLost()),
+    } as never);
+    return (options: Record<string, unknown>) => creations.createAgent(options as never) as never;
+  };
+  const tick = (runtime: unknown) => (runtime as { tick(): Promise<void> }).tick();
+  const two = (mode = "") => `
+title: Release
+${mode}
+steps:
+  - id: work
+    role: { name: implementer, agent: { tier: gpu } }
+    outputs: { branch: {} }
+  - id: side
+    role: { name: implementer, agent: { tier: here } }
+`;
+
+  it("does not wait forever for a host that never comes back", async () => {
+    const { runtime, remote, step } = await setup();
+    remote.create.mockImplementation(realCreate());
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const start = runtime.startStep("m", "run_x", "work", "").then(() => "started", (error: Error) => error.message);
+      // Real time for the files, then the host's.
+      for (let n = 0; n < 200 && remote.create.mock.calls.length === 0; n++) await new Promise((resolve) => setImmediate(resolve));
+      expect(remote.create).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(3 * 60_000);
+      vi.useRealTimers();
+      expect(await start).toMatch(/attempt 1 failed: Paseo host "srv_gpu" cannot be reached: it did not create the agent within 2 min/);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(step().attempts).toHaveLength(1);
+  });
+
+  it("archives the agent that is created after the deadline", async () => {
+    const { runtime, remote, clients, step } = await setup({ createMs: 20 });
+    const open = remote.api.workspaces.open;
+    remote.api.workspaces.open = async (input) => {
+      const workspace = await open(input);
+      clients[0]!.cut();
+      return workspace;
+    };
+    await expect(runtime.startStep("m", "run_x", "work", "")).rejects.toThrow(/did not create the agent within/);
+    expect(remote.agents.size).toBe(0);
+    clients[0]!.restore();
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")?.archivedAt).toBe("now"));
+    expect(remote.agents.get("remote-1")!.sent).toEqual([]);
+    expect(step().attempts).toMatchObject([{ agentId: "unstarted:run_x:work:1" }]);
+  });
+
+  it.each(["create", "connect", "open"].flatMap((at) => [[at, "a manager"], [at, "no manager"]]))("does not hold the plugin's tick (%s, %s): a local step of the run still starts", async (at, who) => {
+    const { runtime, store, remote, local, client } = await setup({ source: two() });
+    await store.mutate("run_x", (run) => {
+      if (who === "no manager") Object.assign(run, { managerAgentId: "", playbook: { ...run.playbook, managerMode: "none" } });
+    });
+    const never = () => new Promise<never>(() => undefined);
+    if (at === "create") remote.create.mockImplementation(realCreate());
+    if (at === "connect") client.mockImplementation(never);
+    if (at === "open") remote.api.workspaces.open = never;
+    (runtime as unknown as { options: { autoStartAgents: boolean } }).options.autoStartAgents = true;
+    void tick(runtime);
+    await vi.waitFor(() => expect(local.create).toHaveBeenCalled(), { timeout: 1_500 });
+    // Later ticks are not held either, and the hosted step is not started twice.
+    await tick(runtime);
+    expect(client.mock.calls.length).toBeLessThanOrEqual(1);
+  });
+
+  it("does not hold start_playbook's first local step either", async () => {
+    const { runtime, remote, local } = await setup({ source: two(), createMs: 200 });
+    remote.create.mockImplementation(() => new Promise<never>(() => undefined));
+    const ready = runtime.autoStartReady("m", "run_x");
+    await vi.waitFor(() => expect(local.create).toHaveBeenCalled(), { timeout: 150 });
+    expect(await ready).toMatchObject({ started: [{ stepId: "side" }], failed: [{ stepId: "work", error: expect.stringMatching(/cannot be reached/) }] });
   });
 });
 

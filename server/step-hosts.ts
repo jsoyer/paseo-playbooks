@@ -31,6 +31,29 @@ export function lostConnection(error: unknown): Error | null {
 }
 
 /**
+ * Waits for a call to a host for at most `ms`, then the host counts as unreachable: the SDK can wait for a lost connection to come
+ * back, for as long as that takes. A value that arrives later goes to `late`.
+ */
+export function withinDeadline<T>(call: Promise<T>, ms: number, serverId: string, what: string, late?: (value: T) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      const limit = ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.ceil(ms / 1000)} s`;
+      reject(new HostUnreachableError(serverId, new Error(`it did not ${what} within ${limit}`)));
+    }, ms);
+    call.then((value) => {
+      clearTimeout(timer);
+      if (expired) late?.(value);
+      else resolve(value);
+    }, (error: unknown) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
+/**
  * The daemon API of a step's host (ADR 2026-12-28-step-host): the plugin's own daemon for a step with no host, else a
  * client of that connected host, opened on first use and kept. The client reconnects by itself, but only after a delay that grows
  * with the outage: `repeatable` replaces one that is still cut off when a step needs it.

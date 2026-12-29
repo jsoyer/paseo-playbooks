@@ -85,7 +85,7 @@ import { isUnstartedAttempt, stepHost, unstartedAttemptId, type BranchCheck, typ
 import { REMOTE_RESULT_RULE, remoteReportReminder, remoteSilenceReminder, remoteStepSystemPrompt } from "./prompts";
 import { finalAssistantText, parseRemoteResult, type RemoteResult } from "./remote-result";
 import { branchNameProblem } from "./branch-name";
-import { HostUnreachableError, lostConnection, StepHosts } from "./step-hosts";
+import { HostUnreachableError, lostConnection, StepHosts, withinDeadline } from "./step-hosts";
 import { listRemoteAgents, subagentsOf } from "./remote-agents";
 import { appliedPolicy, denyMessage, oneTimeRule, describePermission, describeQuestion, type PermissionRequestLike } from "./permissions";
 import { renderTemplate, templateRefs } from "../shared/vars";
@@ -256,6 +256,9 @@ function preapprove(config: AgentConfig, provider: string, tools: string[]): Age
 const REMOTE_WAIT_MS = 60_000;
 /** Between two reads of a remote agent that failed, or that waits for a permission. */
 const REMOTE_RETRY_MS = 5_000;
+/** How long a host may take to open the workspace, or to create the agent, of a step. The SDK's own limit on one call is 60 s. */
+const REMOTE_OPEN_MS = 90_000;
+const REMOTE_CREATE_MS = 120_000;
 /** Between two looks for requests of a remote step agent's own subagents: the wait on the step agent does not report them. */
 const REMOTE_SCAN_MS = 15_000;
 /** Between the reads that confirm a permission answer on another host: `respondToPermission` only sends it. */
@@ -891,7 +894,7 @@ export class Runtime {
 
   constructor(
     private readonly store: RunStore,
-    private readonly options: { dataDir?: string; /** Tests: between two reads of a remote step agent that failed (default 5 s). */ remoteRetryMs?: number; /** Tests: between two looks at the subagents of a remote step agent (default 15 s). */ remoteScanMs?: number; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; stepReadinessMs?: number; workspaceRetryDelaysMs?: readonly number[] } = {},
+    private readonly options: { dataDir?: string; /** Tests: between two reads of a remote step agent that failed (default 5 s). */ remoteRetryMs?: number; /** Tests: how long a host may take to create an agent (default 2 min). */ remoteCreateMs?: number; /** Tests: between two looks at the subagents of a remote step agent (default 15 s). */ remoteScanMs?: number; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; stepReadinessMs?: number; workspaceRetryDelaysMs?: readonly number[] } = {},
     private readonly discovery?: StepDiscovery,
   ) {
     const dir = options.dataDir ?? path.dirname(store.dir);
@@ -4162,6 +4165,10 @@ export class Runtime {
         const key = `${run.id}/${stepId}`;
         if (this.autoStartFailed.has(key) || this.startingSteps.has(key) ||
             (this.workspaceRetries.get(key)?.nextAt ?? 0) > Date.now()) continue;
+        if (stepHost(engine.stepDef(run, stepId))) {
+          this.startDetached(run.id, stepId, () => this.startStep(run.managerAgentId, run.id, stepId, ""), (error) => this.leaveToManager(run.id, stepId, error));
+          continue;
+        }
         try {
           await this.startStep(run.managerAgentId, run.id, stepId, "");
         } catch (error) {
@@ -4174,16 +4181,39 @@ export class Runtime {
             await this.waitForCheckout(run.id, stepId, error);
             continue;
           }
-          // Started by someone else meanwhile: nothing failed.
-          const current = this.store.get(run.id);
-          if (!current || !isActive(current) || isPaused(current) ||
-              current.steps[stepId]?.status !== "ready" || this.startingSteps.has(key)) continue;
-          if (await this.deferWorkspaceStart(run.id, stepId, error)) continue;
-          this.autoStartFailed.set(key, errorText(error));
-          console.error(`[playbooks] could not start "${stepId}" of ${run.id} by itself:`, errorText(error));
+          await this.leaveToManager(run.id, stepId, error);
         }
       }
     }
+  }
+
+  /** The plugin could not start a ready step of a run with a manager: it is tried again when its Workspace is pending, else left to the manager. */
+  private async leaveToManager(runId: string, stepId: string, error: unknown): Promise<void> {
+    const key = `${runId}/${stepId}`;
+    // Started by someone else meanwhile: nothing failed.
+    const current = this.store.get(runId);
+    if (!current || !isActive(current) || isPaused(current) ||
+        current.steps[stepId]?.status !== "ready" || this.startingSteps.has(key)) return;
+    if (await this.deferWorkspaceStart(runId, stepId, error)) return;
+    this.autoStartFailed.set(key, errorText(error));
+    console.error(`[playbooks] could not start "${stepId}" of ${runId} by itself:`, errorText(error));
+  }
+
+  /**
+   * Starts a step on another host beside the tick: a host can take minutes to answer, and the steps of this daemon must not wait
+   * for it. `startStep` marks the step as starting before it waits for anything, so a later tick does not start it again.
+   */
+  private startDetached(runId: string, stepId: string, start: () => Promise<unknown>, failed: (error: unknown) => Promise<unknown>): void {
+    void start().then(() => undefined, async (error: unknown) => {
+      if (this.disposed) return;
+      // Its attempt is recorded as failed: the next tick goes on from there.
+      if (error instanceof RemoteStepError) return this.tick();
+      if (error instanceof SharedCheckoutError) return this.waitForCheckout(runId, stepId, error);
+      // Tried again when the hold ends.
+      if (error instanceof RateHeldError) return;
+      await failed(error);
+      await this.tick();
+    }).catch((error: unknown) => console.error(`[playbooks] could not handle the failed start of "${stepId}" of ${runId}:`, errorText(error)));
   }
 
   /**
@@ -4265,11 +4295,18 @@ export class Runtime {
         } else if (step.kind === "agent") {
           const key = `${runId}/${stepId}`;
           if (this.startingSteps.has(key) || (this.workspaceRetries.get(key)?.nextAt ?? 0) > Date.now()) continue;
+          if (stepHost(step)) {
+            this.startDetached(runId, stepId, () => this.startStep("", runId, stepId, ""), async (error) => {
+              const current = this.store.get(runId);
+              if (!current || !isActive(current) || isPaused(current)) return;
+              if (current.steps[stepId]?.status === "ready" && await this.deferWorkspaceStart(runId, stepId, error)) return;
+              await this.stopRunByPlugin(runId, `step "${stepId}" could not start: ${errorText(error)}`);
+            });
+            continue;
+          }
           try {
             await this.startStep("", runId, stepId, "");
           } catch (error) {
-            // Its attempt is recorded as failed: the next pass applies it, with the step's retries.
-            if (error instanceof RemoteStepError) continue;
             if (error instanceof SharedCheckoutError) {
               await this.waitForCheckout(runId, stepId, error);
               continue;
@@ -6198,15 +6235,23 @@ export class Runtime {
     const started: Array<{ stepId: string; agentId: string; attempt: number; target: string; skipped?: string[] }> = [];
     const failed: Array<{ stepId: string; error: string }> = [];
     const run = managerId === "" ? this.store.get(runId)! : this.ownedRun(managerId, runId);
-    for (const stepId of engine.readySteps(run)) {
-      if (engine.stepDef(run, stepId).kind !== "agent") continue;
+    const start = async (stepId: string) => {
       try {
         started.push({ stepId, ...(await this.startStep(managerId, runId, stepId, "")) });
       } catch (error) {
         if (error instanceof SharedCheckoutError) await this.waitForCheckout(runId, stepId, error);
         else failed.push({ stepId, error: errorText(error) });
       }
+    };
+    // Steps on another host start beside the others, which do not wait for that host.
+    const elsewhere: Array<Promise<void>> = [];
+    for (const stepId of engine.readySteps(run)) {
+      const step = engine.stepDef(run, stepId);
+      if (step.kind !== "agent") continue;
+      if (stepHost(step)) elsewhere.push(start(stepId));
+      else await start(stepId);
     }
+    await Promise.all(elsewhere);
     return { started, failed };
   }
 
@@ -6606,13 +6651,14 @@ export class Runtime {
   private async createRemoteStepAgent(run: Run, step: Step, host: StepHost, attemptNo: number, config: AgentConfig) {
     const role = run.playbook.roles[step.role!]!;
     try {
-      const workspace = await this.hosts.repeatable(host, (api) => api.workspaces.open({ cwd: host.cwd }));
-      // Never repeated: when the connection is lost here, the agent may exist.
-      const agent = await workspace.agents.create({
+      const workspace = await this.hosts.repeatable(host, (api) => withinDeadline(api.workspaces.open({ cwd: host.cwd }), REMOTE_OPEN_MS, host.serverId, `open ${host.cwd}`));
+      // Never repeated: when the connection is lost here, the agent may exist. One that is created after the deadline has no attempt.
+      const creating = workspace.agents.create({
         config: withCodexQuestionGuidance({ ...config, systemPrompt: remoteStepSystemPrompt(run.playbook, step, role, host) }),
         title: `${run.playbook.title} · ${role.title} #${attemptNo}`,
         labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: step.id, "playbooks/attempt": String(attemptNo) },
       });
+      const agent = await withinDeadline(creating, this.options.remoteCreateMs ?? REMOTE_CREATE_MS, host.serverId, "create the agent", (late) => void this.stopRemoteAgent(late.id, { host, runId: run.id }, "archive"));
       this.remoteAgents.set(agent.id, { host, runId: run.id });
       return agent;
     } catch (error) {

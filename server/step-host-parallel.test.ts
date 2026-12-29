@@ -63,7 +63,7 @@ describe("a step hosted on the plugin's own daemon and a local editing step", ()
     const { runtime, store, local, remote } = await start(parallel(role("implementer", HERE_BY_ID), role("implementer", LOCAL)), { autoStart: true });
     await tick(runtime);
     const statuses = () => Object.values(store.get("run_x")!.steps).map((state) => state.status);
-    expect(statuses()).toEqual(["running", "ready"]);
+    await vi.waitFor(() => expect(statuses()).toEqual(["running", "ready"]));
     expect(history(store, "step_start_deferred")).toEqual([expect.stringMatching(/both may edit files.*starts "side" by itself once "work" has ended/)]);
     await tick(runtime);
     expect(history(store, "step_start_deferred")).toHaveLength(1);

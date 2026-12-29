@@ -109,7 +109,7 @@ export function fakeDaemon(name: string) {
       if (state.ignoreStops) return;
       agents.get(id)!.archivedAt = "now";
     },
-    timeline: { refetch: async () => (await state.onTimeline?.(), guard(), { entries: agents.get(id)!.entries, hasOlder: false, startCursor: null }) },
+    timeline: { refetch: async (_options?: unknown) => (await state.onTimeline?.(), guard(), { entries: agents.get(id)!.entries, hasOlder: false, startCursor: null }) },
   });
   const create = vi.fn(async (options: Record<string, unknown>) => {
     guard();
@@ -166,10 +166,11 @@ export function fakeDaemon(name: string) {
 /** What the SDK's client throws once its connection dropped, until it reconnects by itself. */
 export const connectionLost = () => Object.assign(new Error("Transport not connected"), { name: "DaemonConnectionError", code: "DAEMON_CONNECTION_LOST" });
 
-/** One client of a daemon, with its own connection: `cut` drops it for good while the daemon and its other clients go on. */
+/** One client of a daemon, with its own connection: `cut` drops it until `restore`, while the daemon and its other clients go on. As in the SDK, a call on a lost connection fails with a code, except two: creating an agent waits for the connection to come back, and a permission answer throws a plain error. */
 function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
   let broken: (() => Error) | null = null;
   const waits = new Set<(error: Error) => void>();
+  const restored: Array<() => void> = [];
   const check = () => {
     if (broken) throw broken();
   };
@@ -183,6 +184,13 @@ function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
       ...agent,
       refresh: async () => (check(), agent.refresh()),
       send: async (text: string) => (check(), agent.send(text)),
+      reload: async () => (check(), agent.reload()),
+      archive: async () => (check(), agent.archive()),
+      timeline: { refetch: async (options?: unknown) => (check(), agent.timeline.refetch(options)) },
+      respondToPermission: async (answer: Parameters<typeof agent.respondToPermission>[0]) => {
+        if (broken) throw new Error("Transport not connected (status: disconnected)");
+        return agent.respondToPermission(answer);
+      },
       waitForFinish: async () => {
         check();
         const waiting = daemon.agents.get(id)!.finish;
@@ -202,7 +210,10 @@ function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
       },
     };
   };
-  const create = async (options: Record<string, unknown>) => (check(), daemon.create(options));
+  const create = async (options: Record<string, unknown>) => {
+    while (broken) await new Promise<void>((resolve) => restored.push(resolve));
+    return daemon.create(options);
+  };
   const { workspaces, providers } = daemon.api;
   const api = {
     ...daemon.api,
@@ -214,10 +225,14 @@ function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
     },
     dispose: vi.fn(async () => drop(() => new Error("Paseo API is disposed"))),
   };
-  return { api, cut: () => drop(connectionLost) };
+  const restore = () => {
+    broken = null;
+    for (const go of restored.splice(0)) go();
+  };
+  return { api, cut: () => drop(connectionLost), restore };
 }
 
-export async function setup(options: { source?: string; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; reachable?: boolean; /** Why the plugin cannot list its hosts. */ hostsError?: string; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
+export async function setup(options: { source?: string; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; /** How long the creation of a remote agent may take. */ createMs?: number; reachable?: boolean; /** Why the plugin cannot list its hosts. */ hostsError?: string; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "step-host-run-"));
   temps.push(dir);
   const git = async (cwd: string, ...args: string[]) => void (await promisify(execFile)("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd }));
@@ -260,7 +275,7 @@ export async function setup(options: { source?: string; autoStart?: boolean; /**
   });
   const paseo = { ...local.api, hosts: { client, list: listHosts } };
   const open = async (runs = store) => {
-    const runtime = new Runtime(runs, { autoStartAgents: options.autoStart ?? false, remoteRetryMs: options.retryMs ?? 1, pollMs: 60_000, remoteScanMs: 5 });
+    const runtime = new Runtime(runs, { autoStartAgents: options.autoStart ?? false, remoteRetryMs: options.retryMs ?? 1, pollMs: 60_000, remoteScanMs: 5, ...(options.createMs ? { remoteCreateMs: options.createMs } : {}) });
     runtimes.push(runtime);
     await runtime.attach(paseo as never);
     return runtime;
