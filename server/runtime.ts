@@ -863,7 +863,7 @@ export class Runtime {
   private readonly remotePermissions: RemotePermissions;
   private readonly remoteDeciders: RemoteDeciders;
   /** Prompts sent to each agent on another host: `count` changes when one leaves and when it arrived, `open` are on their way. */
-  private readonly remoteSends = new Map<string, { count: number; open: number }>();
+  private readonly remoteSends = new Map<string, { count: number; open: number; /** Settles when the latest prompt left. */ last: Promise<void> }>();
   /** Turns of agents on another host that are being recorded: a nudge waits for that. */
   private readonly remoteEnds = new Map<string, Promise<void>>();
   /** Agents created on another host by this plugin instance, known here before (and after) their attempt is in the store. */
@@ -7446,6 +7446,8 @@ export class Runtime {
     const owed = this.remoteAttempt(runId, stepId, agent.id)?.owed;
     if (!owed) throw new UserError(`step "${stepId}" changed while its agent was prompted`);
     await this.sendRemote(agent.id, async () => {
+      // It may have waited for another prompt.
+      if (this.remoteAttempt(runId, stepId, agent.id)?.owed?.mark !== owed.mark) throw new UserError(`step "${stepId}" changed while its agent was prompted`);
       await agent.send(owed.text);
       // The host has it: a mark that could not be taken away is, once the conversation is read.
       await this.clearOwed(runId, stepId, owed).catch((error: unknown) => console.error(`[playbooks] could not save that step "${stepId}" of ${runId} got its prompt:`, errorText(error)));
@@ -7500,12 +7502,15 @@ export class Runtime {
 
   /** Sends a prompt to an agent on another host whose turn may be ending: the turn that is being waited for is then not its last. */
   private async sendRemote(agentId: string, send: () => Promise<unknown>): Promise<void> {
-    const sends = this.remoteSends.get(agentId) ?? { count: 0, open: 0 };
+    const sends = this.remoteSends.get(agentId) ?? { count: 0, open: 0, last: Promise.resolve() };
     this.remoteSends.set(agentId, sends);
     sends.count += 1;
     sends.open += 1;
+    // One after the other: the agent gets its prompts in the order they were given.
+    const sending = sends.last.then(send);
+    sends.last = sending.then(() => undefined, () => undefined);
     try {
-      await send();
+      await sending;
     } finally {
       sends.open -= 1;
       sends.count += 1;
@@ -8581,7 +8586,8 @@ export class Runtime {
     const host = attempt.host!;
     if (isUnstartedAttempt(attempt.agentId)) throw new UserError(`step "${stepId}" has no agent to nudge: it could not start on its host. Apply its failure with complete_step`);
     if (!isStepLive(run, stepId)) throw new UserError(`step "${stepId}" can no longer change: run ${run.id} is ${run.status}`);
-    if (state.status === "running" && attempt.owed) throw new UserError(`step "${stepId}": the last message to its agent is still on its way to host "${host.serverId}": try again in a minute`);
+    const onItsWay = () => new UserError(`step "${stepId}": the last message to its agent is still on its way to host "${host.serverId}": try again in a minute`);
+    if (state.status === "running" && attempt.owed) throw onItsWay();
     if (attempt.waiting && !model) throw new UserError(`step "${stepId}" waits for tokens until ${attempt.waiting.until}: the plugin restarts it by itself then. To go on now, nudge it with another model`);
     // Before the attempt is reopened: an unreachable host changes nothing.
     const api = await this.hosts.api(host).catch((error: unknown) => {
@@ -8602,6 +8608,8 @@ export class Runtime {
     const saved = await this.store.mutate(runId, (current) => {
       // The end of its turn is being recorded since: the nudge applies to what the step is then.
       if (this.remoteEnds.has(attempt.agentId)) return false;
+      // Another nudge was faster: what it saved would be lost.
+      if (current.steps[stepId]?.status === "running" && current.steps[stepId]!.attempts.at(-1)?.owed) throw onItsWay();
       // The agent works again: its next turn end reports again (after a timeout, its report replaces the timeout failure).
       if (before) engine.reopenAttempt(current, stepId, nowIso());
       const reopened = engine.currentAttempt(current, stepId)!;
@@ -8675,7 +8683,7 @@ export class Runtime {
     const state = run.steps[stepId]!;
     const attempt = state.attempts.at(-1)!;
     if (state.status !== "running" && state.status !== "reported") throw new UserError(`step "${stepId}" is ${state.status}; only a running or reported step can move to another model (start_step takes model too)`);
-    if (attempt.n !== previous.n || attempt.agentId !== previous.agentId) throw new UserError(`step "${stepId}" changed meanwhile: look at it again`);
+    if (attempt.n !== previous.n || attempt.agentId !== previous.agentId || attempt.prompts !== previous.prompts) throw new UserError(`step "${stepId}" changed meanwhile: look at it again`);
     if (attempt.report) throw new UserError(`step "${stepId}" attempt ${attempt.n} already reported ${attempt.report.outcome}: call complete_step (or nudge_step without model)`);
     const host = attempt.host!;
     const [primary] = await this.stepCandidates(run, step);
@@ -10213,7 +10221,9 @@ export class Runtime {
     try {
       // Its turn may have ended while the host was read: a prompt would start another one.
       if (this.remoteEnds.has(agentId) || !this.remoteAttempt(runId, stepId, agentId)) return;
-      await this.sendRemote(agentId, () => api.agents.ref(agentId).send(remoteSilenceReminder(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" }));
+      await this.sendRemote(agentId, async () => {
+        if (this.remoteAttempt(runId, stepId, agentId)) await api.agents.ref(agentId).send(remoteSilenceReminder(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" });
+      });
     } catch (error) {
       console.error(`[playbooks] could not remind silent step "${stepId}" of ${runId}:`, errorText(error));
       return;

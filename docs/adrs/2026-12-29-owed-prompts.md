@@ -21,7 +21,8 @@ answer to a prompt it had never seen.
   it on this attempt were stopped, and the step's time starts again (`remote_prompt_resent` in the history).
 - While the agent works, nothing is sent: the prompt may be about to enter the conversation. While the run is paused, neither.
 - A conversation that cannot be read counts as a host that cannot be reached: tried again, and the step fails after 5 minutes.
-- `nudge_step` whose answer was lost says that the plugin takes care of the message, so that the manager does not repeat it. Another
+- `nudge_step` whose answer was lost says that the plugin takes care of the message, so that the manager does not repeat it. (Two at once: the second is
+  refused in the write that would replace the first. Prompts for one agent leave one after the other, reminders included.) Another
   nudge is refused until then. When the host said no, or the message never left, the step is what it was before.
 - Runs saved without the mark are read as before. Local attempts have none of these fields, and their prompts no such line.
 

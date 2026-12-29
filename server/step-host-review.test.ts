@@ -337,3 +337,81 @@ steps:
     expect(run(ctx).gates[0]!.escalated).toBeNull();
   });
 });
+
+describe("5: two prompts for one agent at once", () => {
+  /** The first prompt after `slow()` takes longest to arrive. */
+  const slowFirst = (ctx: Ctx, matches: (text: string) => boolean = () => true) => {
+    const ref = ctx.remote.api.agents.ref;
+    let first = true;
+    ctx.remote.api.agents.ref = (id: string) => ({ ...ref(id), send: async (text: string) => {
+      if (first && matches(text)) {
+        first = false;
+        await wait(80);
+      }
+      return ref(id).send(text);
+    } });
+  };
+  const texts = (ctx: Ctx, id = "remote-1") => ctx.remote.agents.get(id)!.sent.slice(1).map((text) => text.split("\n")[0]);
+
+  it.each(["running", "reported"])("the second nudge of a %s step is refused until the first arrived", async (status) => {
+    const ctx = await working();
+    if (status === "reported") {
+      ctx.remote.end("remote-1", block(RESULT));
+      await ctx.settled("reported");
+    }
+    slowFirst(ctx);
+    const results = await Promise.allSettled([ctx.runtime.nudgeStep("run_x", "work", "first"), ctx.runtime.nudgeStep("run_x", "work", "second")]);
+    expect(results.map((result) => result.status)).toEqual(["fulfilled", "rejected"]);
+    expect(String((results[1] as PromiseRejectedResult).reason)).toMatch(/still on its way to host "srv_gpu"/);
+    expect(texts(ctx)).toEqual(["first"]);
+    expect(ctx.step().status).toBe("running");
+    await ctx.runtime.nudgeStep("run_x", "work", "second");
+    expect(texts(ctx)).toEqual(["first", "second"]);
+  });
+
+  it("a nudge comes after the reminder to report that is on its way", async () => {
+    const ctx = await working();
+    slowFirst(ctx, (text) => text.includes("without a usable result"));
+    ctx.remote.end("remote-1", "I think I am done.");
+    await vi.waitFor(() => expect(ctx.step().attempts[0]!.reminded).toBe(true));
+    await ctx.runtime.nudgeStep("run_x", "work", "nudge").catch(() => undefined);
+    await wait(50);
+    expect(texts(ctx)[0]).toContain("without a usable result");
+    // Whatever was accepted came later, and once.
+    expect(texts(ctx).slice(1).every((text) => text === "nudge")).toBe(true);
+    expect(texts(ctx).length).toBeLessThanOrEqual(2);
+  });
+
+  it("a nudge comes after the silence reminder that is on its way", async () => {
+    const ctx = await working({ source: ESCALATE.replace("prompt:", "silence: 1s, prompt:") });
+    slowFirst(ctx, (text) => text.includes("no activity"));
+    // The plugin sends it by itself, a second after the last activity.
+    const { remoteSends } = ctx.runtime as unknown as { remoteSends: Map<string, { open: number }> };
+    await vi.waitFor(() => expect(remoteSends.get("remote-1")!.open).toBe(1), { timeout: 5_000, interval: 5 });
+    await ctx.runtime.nudgeStep("run_x", "work", "nudge");
+    expect(texts(ctx)).toEqual([expect.stringContaining("no activity"), "nudge"]);
+  });
+
+  it("a nudge that is accepted while a move checks its model is not lost to that move", async () => {
+    const ctx = await working();
+    const { listModels } = ctx.remote.api.providers;
+    ctx.remote.api.providers.listModels = async (provider: string) => (await wait(40), listModels(provider));
+    const move = ctx.runtime.nudgeStep("run_x", "work", "", false, { target: "claude/remote-only" }).then(() => "moved", (error: Error) => error.message);
+    await wait(10);
+    await ctx.runtime.nudgeStep("run_x", "work", "nudge");
+    expect(await move).toMatch(/changed/);
+    expect(ctx.step().attempts[0]!.agentId).toBe("remote-1");
+    expect(texts(ctx)).toEqual(["nudge"]);
+  });
+
+  it("of a nudge and a move to another model, one wins and the other changes nothing", async () => {
+    const ctx = await working();
+    slowFirst(ctx);
+    const results = await Promise.allSettled([ctx.runtime.nudgeStep("run_x", "work", "nudge"), ctx.runtime.nudgeStep("run_x", "work", "moved", false, { target: "claude/remote-only" })]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const moved = results[1]!.status === "fulfilled";
+    expect(ctx.step().attempts[0]!.agentId).toBe(moved ? "remote-2" : "remote-1");
+    expect(texts(ctx)).toEqual(moved ? [] : ["nudge"]);
+    if (!moved) await vi.waitFor(() => expect(ctx.remote.agents.get("remote-2")?.archivedAt ?? "now").toBe("now"));
+  });
+});
