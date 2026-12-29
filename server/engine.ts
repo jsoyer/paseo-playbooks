@@ -2685,8 +2685,6 @@ export function applyAdmission(pipeline: Run, stageId: string, sent: string[], r
 
 /** What the plugin writes as `decidedBy` when its own policy closes a permission gate. */
 export const PERMISSION_POLICY_BY = "plugin policy (permissions.on_request)";
-/** The same for the gate of an agent on another host. */
-export const REMOTE_PERMISSION_POLICY_BY = "plugin policy (permissions.remote.on_request)";
 
 /**
  * Opens a `permission` gate for an agent's tool permission request (`permissions.on_request: escalate`): a human gate like
@@ -2783,13 +2781,13 @@ function decideManagerQuestion(run: Run, gate: Gate, decision: GateDecision, fx:
 }
 
 /** The request is gone (answered elsewhere, the agent was canceled or reloaded): its pending gate closes, decided by nobody. */
-export function dismissPermissionGates(run: Run, agentId: string, requestId: string | null, why: string, now: string, by = PERMISSION_POLICY_BY): Gate[] {
+export function dismissPermissionGates(run: Run, agentId: string, requestId: string | null, why: string, now: string): Gate[] {
   const closed: Gate[] = [];
   for (const gate of run.gates) {
     if ((gate.kind !== "permission" && gate.kind !== "manager_question") || gate.status !== "pending" || gate.permission?.agentId !== agentId || (requestId !== null && gate.permission.requestId !== requestId)) continue;
     gate.status = "dismissed";
     gate.comment = why;
-    gate.decidedBy = by;
+    gate.decidedBy = PERMISSION_POLICY_BY;
     gate.decidedVia = null;
     gate.decidedAt = now;
     log(run, now, "gate_decided", gate.stepId, `${gate.id}: dismissed (${why})`);
@@ -2813,6 +2811,33 @@ function decidePermission(run: Run, gate: Gate, decision: GateDecision, fx: Effe
   updateStatus(run);
   fx.notes.push(`Gate ${gate.id}: ${choice.id}.`);
   return fx;
+}
+
+/**
+ * `openPermissionGate` for an agent on another host. `fingerprint` says what the request asks for: its host may use an id again, so
+ * only an open gate for the same thing keeps another from opening.
+ */
+export function openRemotePermissionGate(run: Run, input: Parameters<typeof openPermissionGate>[1] & { fingerprint: string }, now: string): Gate | null {
+  const same = (gate: Gate) => gate.kind === "permission" && gate.permission?.agentId === input.agentId && gate.permission.requestId === input.requestId;
+  if (run.gates.some((gate) => same(gate) && gate.status === "pending" && gate.permission!.fingerprint === input.fingerprint)) return null;
+  // `openPermissionGate` opens one gate per id, for good: the fingerprint and the count make this one new.
+  const gate = openPermissionGate(run, { ...input, requestId: `${input.requestId}/${input.fingerprint}/${run.gates.length}` }, now);
+  if (gate) gate.permission = { agentId: input.agentId, requestId: input.requestId, tool: input.tool, fingerprint: input.fingerprint };
+  return gate;
+}
+
+/** Closes open gates of agents on another host, decided by nobody. */
+export function dismissRemotePermissionGates(run: Run, ids: ReadonlySet<string>, why: string, now: string): void {
+  for (const gate of run.gates) {
+    if (!ids.has(gate.id) || gate.kind !== "permission" || gate.status !== "pending") continue;
+    gate.status = "dismissed";
+    gate.comment = why;
+    gate.decidedBy = "plugin policy (permissions.remote.on_request)";
+    gate.decidedVia = null;
+    gate.decidedAt = now;
+    log(run, now, "gate_decided", gate.stepId, `${gate.id}: dismissed (${why})`);
+  }
+  updateStatus(run);
 }
 
 /**

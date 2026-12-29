@@ -17,7 +17,16 @@ whether the host received it.
 - While the plugin waits for a remote turn and the agent stops for a permission, it reads the agent's
   `pendingPermissions` on its host and gives each request to the same code as a local one: a policy, its `allow` rules and
   `permission` gates (which policy: `2026-12-28-remote-permission-policy.md`). The answer goes to the agent's host.
-- An answer counts once the host no longer lists the request. Until then nothing is recorded as answered.
+- An answer counts once the host no longer lists the request. Reads that fail while the plugin checks that are made again. When
+  the host still lists the request after some seconds, nothing is recorded as answered. When it cannot be asked at all, the
+  decision is recorded with who took it and "sent, not confirmed by the host", since the agent may have acted on it; if the host
+  turns out to have the request still, the same answer is given again.
+- An answer is for what was shown, not for an id: the host chooses the ids and may use one again. The gate keeps a fingerprint of
+  the request (its name, title, description, input and detail). A request that no longer matches gets no answer: its gate closes
+  and a new one shows what the agent asks for now. The same request raised again after its answer is a new one too. (For an
+  agent of the plugin's own daemon, an id that comes back is still not shown, as before.)
+- One attempt may raise 50 requests that need a human, and 2000 that a policy answers, its subagents' included. After that the
+  step fails and its agent is stopped: they would fill the run and wake people without end.
 - A gate of a remote agent is answered on the host first and decided in the run after. If the host does not confirm, the
   caller gets an error, the history says so (`permission_unanswered`) and the gate stays open. A local gate keeps its
   order: decided, then answered.
