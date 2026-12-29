@@ -2587,7 +2587,7 @@ export class Runtime {
       }
       const remote = this.remoteOf(agentId);
       if (remote) {
-        await this.stopRemoteAgent(agentId, remote, false);
+        if (!(await this.stopRemoteAgent(agentId, remote, false))) failed = true;
         continue;
       }
       const agent = this.api().agents.ref(agentId);
@@ -2612,7 +2612,7 @@ export class Runtime {
     if (isUnstartedAttempt(agentId)) return;
     const remote = this.remoteOf(agentId);
     if (remote) {
-      await this.stopRemoteAgent(agentId, remote, true);
+      if (!(await this.stopRemoteAgent(agentId, remote, true))) onFailure?.();
       return;
     }
     const agent = this.api().agents.ref(agentId);
@@ -7109,32 +7109,61 @@ export class Runtime {
   private async failRemoteStep(runId: string, stepId: string, agentId: string, summary: string): Promise<void> {
     // The plugin stops: the agent may be fine, and the next start of the plugin finds out.
     if (this.disposed) return;
-    const host = this.remoteAttempt(runId, stepId, agentId)?.host;
-    await this.store.mutate(runId, (current) => {
+    const stop = await this.store.mutate(runId, (current) => {
       const last = current.steps[stepId]?.attempts.at(-1);
-      if (current.steps[stepId]?.status === "running" && last?.agentId === agentId) {
-        last.report = { outcome: "failure", summary, outputs: {} };
-        delete last.owed;
-      }
+      if (current.steps[stepId]?.status !== "running" || last?.agentId !== agentId) return null;
+      last.report = { outcome: "failure", summary, outputs: {} };
+      delete last.owed;
+      return last.host ? this.planRemoteStop(current, agentId, last.host, false) : null;
     });
-    if (host) await this.stopRemoteAgent(agentId, { host, runId }, false);
+    if (stop) this.tryRemoteStop(runId, stop);
     await this.onStepTurnEnded(runId, agentId, "failed");
+  }
+
+  /** Writes in the run that an agent on another host must stop, or be archived: in the write that makes it so, a restart cannot come in between. Then `tryRemoteStop`. */
+  private planRemoteStop(run: Run, agentId: string, host: StepHost, archive: boolean): RemoteStop | null {
+    if (isUnstartedAttempt(agentId) || this.archivedRemote.has(agentId)) return null;
+    this.withdrawnStops.delete(agentId);
+    const before = run.remoteStops?.find((entry) => entry.agentId === agentId);
+    if (before) {
+      before.archive ||= archive;
+      return { ...before };
+    }
+    const stop: RemoteStop = { agentId, host, archive, since: nowIso() };
+    run.remoteStops = [...(run.remoteStops ?? []), stop];
+    return { ...stop };
   }
 
   /**
    * Has an agent on another host stop its turn, or be archived. Returns once that is written in the run, so a restart does not forget
-   * it; the host is asked beside the run, which must not wait for it.
+   * it; the host is asked beside the run, which must not wait for it. False: it could not be written, and only this process knows.
    */
-  private async stopRemoteAgent(agentId: string, { host, runId }: { host: StepHost; runId: string }, archive: boolean): Promise<void> {
-    if (isUnstartedAttempt(agentId) || this.archivedRemote.has(agentId) || !this.store.get(runId)) return;
+  private async stopRemoteAgent(agentId: string, { host, runId }: { host: StepHost; runId: string }, archive: boolean): Promise<boolean> {
+    if (isUnstartedAttempt(agentId) || this.archivedRemote.has(agentId) || !this.store.get(runId)) return true;
     this.withdrawnStops.delete(agentId);
     let stop: RemoteStop = { agentId, host, archive, since: nowIso() };
-    await this.store.mutate(runId, (run) => {
-      const before = run.remoteStops?.find((entry) => entry.agentId === agentId);
-      if (before) stop = { ...before, archive: archive || before.archive };
-      run.remoteStops = [...(run.remoteStops ?? []).filter((entry) => entry !== before), stop];
-    }).catch((error: unknown) => console.error(`[playbooks] could not save that agent ${agentId} must stop:`, errorText(error)));
+    let saved = true;
+    await this.store.mutate(runId, (run) => void (stop = this.planRemoteStop(run, agentId, host, archive) ?? stop)).catch((error: unknown) => {
+      saved = false;
+      console.error(`[playbooks] could not save that agent ${agentId} must stop:`, errorText(error));
+    });
     this.tryRemoteStop(runId, stop);
+    return saved;
+  }
+
+  /** The stops of a cancellation, for `planRemoteStop`: of the agents it ends, of those before them on the same attempt, and of the deciders of the gates it closes. */
+  private stopsOfCancel(run: Run, effects: engine.Effects, openGates: ReadonlySet<string>): RemoteStop[] {
+    const ended = new Set([...effects.cancelAgents, ...effects.archiveAgents]);
+    const attempts = Object.values(run.steps).flatMap((state) => {
+      const attempt = state.attempts.at(-1);
+      return attempt?.host && ended.has(attempt.agentId) ? [{ ...attempt, host: attempt.host }] : [];
+    });
+    return [
+      ...attempts.map(({ agentId, host }) => this.planRemoteStop(run, agentId, host, effects.archiveAgents.includes(agentId))),
+      ...attempts.flatMap(({ agentId, agents, host }) => agents.filter((agent) => agent.agentId !== agentId).map((agent) => this.planRemoteStop(run, agent.agentId, host, true))),
+      ...run.gates.flatMap((gate) => (gate.remoteDecider && gate.deciderAgentId && gate.status !== "pending" && openGates.has(gate.id) && !this.stoppedDeciders.has(gate.deciderAgentId)
+        ? [this.planRemoteStop(run, gate.deciderAgentId, gate.remoteDecider.host, true)] : [])),
+    ].filter((stop) => stop !== null);
   }
 
   private tryRemoteStop(runId: string, stop: RemoteStop, tries = 0): void {
@@ -8214,7 +8243,7 @@ export class Runtime {
     const skip = skipAutomaticRetroBy === undefined ? undefined : { actor: skipAutomaticRetroBy, expectedSeq: expectedSeq! };
     // Cascaded stops inherit durable cleanup only. Their own after-task policy still applies.
     const tracked = !!skip || options?.trackCleanup === true;
-    const { effects, canceled } = await this.store.mutate(runId, (current) => {
+    const { effects, canceled, stops } = await this.store.mutate(runId, (current) => {
       if (ended !== isTerminal(current.status) || (expectedSeq !== undefined && expectedSeq !== current.seq) ||
           current.history.some((entry) => entry.seq > target.seq && entry.type === "run_restarted")) {
         throw new UserError("Cancellation target changed. Check get_run.");
@@ -8223,7 +8252,9 @@ export class Runtime {
       if (skip && current.playbook.after.some((task) => task.id === "retro" && task.steps.some((id) => this.startingSteps.has(`${runId}/${id}`)))) {
         throw new UserError("A retrospective step is still starting. Check get_run.");
       }
+      const openGates = current.version === HOSTED_RUN_VERSION ? new Set(current.gates.flatMap((gate) => (gate.status === "pending" ? [gate.id] : []))) : null;
       const effects = engine.cancelRun(current, reason, nowIso(), skip);
+      const stops = openGates ? this.stopsOfCancel(current, effects, openGates) : [];
       if (tracked) {
         const childSeq: Record<string, number> = {};
         for (const state of Object.values(current.steps)) {
@@ -8235,8 +8266,9 @@ export class Runtime {
         }
         current.cancellationCleanup = { cancelAgents: effects.cancelAgents, archiveAgents: effects.archiveAgents, childSeq };
       }
-      return { effects, canceled: current };
+      return { effects, canceled: current, stops };
     }, { requirePersistence: tracked });
+    for (const stop of stops) if (!effects.cancelAgents.includes(stop.agentId) && !effects.archiveAgents.includes(stop.agentId)) this.tryRemoteStop(runId, stop);
     // Cancellation is committed. A failed cleanup or notification must not turn it into a tool error.
     let cleaned = true;
     await this.applyEffects(runId, effects, tracked ? "commit" : undefined).catch((error: unknown) => {
@@ -10260,15 +10292,17 @@ export class Runtime {
       await this.finishScript(runId, stepId, agentId, { outcome: "failure", summary: `timed out after ${Math.round(timeoutMs / 60000)} min (${checks} check(s))${lastLine ? `; last output: ${lastLine.slice(0, 300)}` : ""}`, outputs: {} }, "timeout");
       return;
     }
+    let stop: RemoteStop | null = null;
     const timedOut = await this.store.mutate(runId, (current) => {
       const last = current.steps[stepId]!.attempts.at(-1)!;
       if (last.n !== attempt.n || last.agentId !== agentId || current.steps[stepId]!.status !== "running") return false;
       if (last.report?.outcome !== "failure") last.report = { outcome: "failure", summary: `timed out after ${Math.round(timeoutMs / 60000)} min`, outputs: {} };
+      if (last.host) stop = this.planRemoteStop(current, agentId, last.host, false);
       return true;
     });
     if (!timedOut) return;
     await this.onStepTurnEnded(runId, agentId, "timeout");
-    if (attempt.host) return this.stopRemoteAgent(agentId, { host: attempt.host, runId }, false);
+    if (attempt.host) return stop ? this.tryRemoteStop(runId, stop) : undefined;
     await this.api().agents.ref(agentId).reload().catch(() => undefined);
   }
 

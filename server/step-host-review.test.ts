@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { choicesOfGate } from "../shared/gates";
 import { describeHostedPermission, describePermission } from "./permissions";
 import { requestView } from "./remote-permissions";
+import { RunStore } from "./store";
 import { block, history, playbook, type PermissionRequest, RESULT, setup } from "../test/step-host-fixture";
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -413,5 +414,128 @@ describe("5: two prompts for one agent at once", () => {
     expect(ctx.step().attempts[0]!.agentId).toBe(moved ? "remote-2" : "remote-1");
     expect(texts(ctx)).toEqual(moved ? [] : ["nudge"]);
     if (!moved) await vi.waitFor(() => expect(ctx.remote.agents.get("remote-2")?.archivedAt ?? "now").toBe("now"));
+  });
+});
+
+describe("4: the order to stop an agent, when its host is offline and the disk refuses the next write", () => {
+  type Saved = { status: string; remoteStops?: Array<{ agentId: string }>; cancellationCleanup?: unknown; steps: Record<string, { attempts: Array<{ report: unknown }> }> };
+  /** From now on, writes of a run fail when `refuse` says so. Returns how many did. */
+  const disk = (ctx: { store: Ctx["store"] }, refuse: (next: Saved, before: Saved) => boolean) => {
+    const { snapshots } = ctx.store as unknown as { snapshots: { write(file: string, next: Saved, create?: boolean): Promise<void> } };
+    const write = snapshots.write.bind(snapshots);
+    const state = { failed: 0, full: true };
+    snapshots.write = async (file, next, create) => {
+      if (state.full && refuse(next, ctx.store.get("run_x") as unknown as Saved)) {
+        state.failed += 1;
+        throw new Error("ENOSPC: no space left on device");
+      }
+      return write(file, next, create);
+    };
+    return state;
+  };
+  /** The write that adds a stop to a run that was already saved in its new state. */
+  const later = (next: Saved, before: Saved) => (next.remoteStops?.length ?? 0) > (before.remoteStops?.length ?? 0) && next.status === before.status
+    && JSON.stringify(next.steps.work?.attempts.at(-1)?.report ?? null) === JSON.stringify(before.steps.work?.attempts.at(-1)?.report ?? null);
+  const stopped = (ctx: Pick<Ctx, "remote">, id: string) => ctx.remote.agents.get(id)!.archivedAt !== null || ctx.remote.agents.get(id)!.status === "idle";
+  const restarted = async (ctx: Ctx) => {
+    await ctx.runtime.dispose();
+    ctx.remote.state.down = null;
+    // A run with a cancellation receipt is not one plain file.
+    const store = new RunStore(ctx.store.dir);
+    await store.init();
+    return { ...ctx, store, runtime: await ctx.open(store) };
+  };
+
+  it.each([["", false], [" with tracked cleanup", true]])("survives a restart after a cancel%s", async (_name, trackCleanup) => {
+    const ctx = await working();
+    ctx.remote.drop("Host srv_gpu is offline");
+    disk(ctx, later);
+    await ctx.runtime.cancelRun("run_x", "stop", null, { trackCleanup });
+    const next = await restarted(ctx);
+    expect(run(next).status).toBe("canceled");
+    await vi.waitFor(() => expect(stopped(ctx, "remote-1")).toBe(true));
+    await vi.waitFor(() => expect(run(next)).not.toHaveProperty("remoteStops"));
+    expect(run(next).cancellationCleanup).toBeUndefined();
+  });
+
+  it("also for the agent before it, and for a gate's decider", async () => {
+    const source = `
+title: Release
+steps:
+  - id: work
+    role: { name: implementer, agent: { tier: gpu }, prompt: "Work" }
+    outputs: { branch: {} }
+  - id: ship
+    gate: { question: "Ship it?", decider: { by: role, role: reviewer, agent: { tier: gpu } } }
+`;
+    const ctx = await working({ source });
+    await ctx.runtime.nudgeStep("run_x", "work", "", false, { target: "claude/remote-only" });
+    await vi.waitFor(() => expect(ctx.remote.agents.get("remote-1")!.archivedAt).toBe("now"));
+    await ctx.runtime.requestGate("m", "run_x", "ship", "Ship?", "");
+    await vi.waitFor(() => expect(ctx.remote.agents.get("remote-3")?.sent).toHaveLength(1));
+    // As if the stop of the first one had been lost.
+    ctx.remote.agents.get("remote-1")!.archivedAt = null;
+    ctx.remote.agents.get("remote-1")!.status = "running";
+    (ctx.runtime as unknown as { archivedRemote: Set<string> }).archivedRemote.clear();
+    ctx.remote.drop("Host srv_gpu is offline");
+    disk(ctx, later);
+    await ctx.runtime.cancelRun("run_x", "stop", null);
+    const next = await restarted(ctx);
+    await vi.waitFor(() => expect(["remote-1", "remote-3"].map((id) => ctx.remote.agents.get(id)!.archivedAt)).toEqual(["now", "now"]));
+    await vi.waitFor(() => expect(stopped(ctx, "remote-2")).toBe(true));
+    await vi.waitFor(() => expect(run(next)).not.toHaveProperty("remoteStops"));
+  });
+
+  it("a stop that cannot be saved keeps the receipt of the cancellation", async () => {
+    const ctx = await working();
+    await ctx.runtime.dispose();
+    // As 3419803 left it: canceled, its cleanup not done, and no stop.
+    const canceled = (saved: unknown) => {
+      const file = saved as Record<string, unknown> & { steps: Record<string, { status: string }> };
+      file.status = "canceled";
+      file.steps.work!.status = "failed";
+      file.cancellationCleanup = { cancelAgents: ["remote-1"], archiveAgents: [], childSeq: {} };
+    };
+    const { mutate } = RunStore.prototype;
+    RunStore.prototype.mutate = function <T>(this: RunStore, id: string, fn: (run: never) => T | Promise<T>, options?: never) {
+      return mutate.call(this, id, async (current) => {
+        const result = await fn(current as never);
+        if (current.remoteStops) throw new Error("refused");
+        return result;
+      }, options) as Promise<T>;
+    } as typeof mutate;
+    ctx.remote.drop("Host srv_gpu is offline");
+    let next;
+    try {
+      next = await ctx.reopen(canceled);
+      await wait(60);
+    } finally {
+      RunStore.prototype.mutate = mutate;
+    }
+    expect(next.store.get("run_x")!.cancellationCleanup).toBeDefined();
+    const last = await restarted({ ...ctx, ...next });
+    await vi.waitFor(() => expect(stopped(last, "remote-1")).toBe(true));
+    await vi.waitFor(() => expect(run(last).cancellationCleanup).toBeUndefined());
+  });
+
+  it("survives a restart after a step that failed", async () => {
+    const lost = await working({ source: playbook({ retries: 0 }) });
+    disk(lost, later);
+    lost.remote.drop("Host srv_gpu is offline");
+    await lost.settled("reported");
+    await restarted(lost);
+    await vi.waitFor(() => expect(stopped(lost, "remote-1")).toBe(true));
+  });
+
+  it("survives a restart after a step that timed out", async () => {
+    const late = await working({ source: playbook({ retries: 0 }).replace("retries: 0", "retries: 0\n    timeout: 1s") });
+    disk(late, later);
+    // The host takes no stop; the step runs into its timeout.
+    late.remote.state.ignoreStops = true;
+    await vi.waitFor(() => expect(late.step().attempts[0]!.turnEnd).toBe("timeout"), { timeout: 5_000 });
+    late.remote.state.ignoreStops = false;
+    late.remote.drop("Host srv_gpu is offline");
+    await restarted(late);
+    await vi.waitFor(() => expect(stopped(late, "remote-1")).toBe(true));
   });
 });
