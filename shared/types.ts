@@ -1428,6 +1428,8 @@ export const RunSchema = z.object({
   workspaceArchive: z.enum(["done", "skipped"]).nullable().default(null),
   /** `provider/model` targets that ran out of tokens in this run: later agents skip them for the next target of their chain. */
   exhausted: z.array(ExhaustedEntrySchema).default([]),
+  /** The same for the agents of other hosts, whose accounts are not this daemon's. Absent when there is none. */
+  hostExhausted: z.array(z.object({ serverId: z.string(), target: z.string(), at: z.string() })).optional(),
   /** The run's private git worktree (`isolation: worktree`); null when it works in the workspace checkout. */
   worktree: RunWorktreeSchema.nullable().default(null),
   /** A copy of the run's `<relDir>/scripts/` tree from origin/<branch>, taken by `refresh_scripts`; script steps run it before the worktree's. Null until refreshed. */

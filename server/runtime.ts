@@ -143,6 +143,14 @@ const RETURNING_FIRST_MS = 15 * 60_000;
 /** How long a host may take to say what an agent spent: the step's result waits for it. */
 const REMOTE_USAGE_MS = 15_000;
 
+/** The longest wait for tokens on another host before its targets are tried again: the longest usual window, and less than a timer can hold. */
+const REMOTE_WAIT_MAX_MS = 7 * 86_400_000;
+
+/** One target of a step, resolved. */
+type StepTarget = { target: AgentTarget; provider: string; model: string | undefined; explicitMode: boolean };
+const targetName = (target: Pick<StepTarget, "provider" | "model">) => `${target.provider}/${target.model}`;
+const sameHost = (a: StepHost, b: StepHost) => a.serverId === b.serverId && a.cwd === b.cwd;
+
 /** The usage a host reports, without what is no amount. Null: it reports none. */
 function remoteReading(usage: unknown): (UsageReading & { totalCostUsd?: number }) | null {
   if (typeof usage !== "object" || usage === null) return null;
@@ -305,7 +313,6 @@ function overrideTarget(primary: { target: AgentTarget; provider: string }, over
   };
 }
 
-/** What a decided permission gate answers its agent. */
 const MANAGER_LABEL = "playbooks/manager";
 const LAUNCH_RECOVERY_LABEL = "playbooks/launch-recovery";
 const LAUNCH_RECOVERY_INPUTS_LABEL = "playbooks/launch-recovery-inputs";
@@ -1121,6 +1128,8 @@ export class Runtime {
     }
   }
 
+  /** The usage of other hosts, by `serverId`. */
+  private readonly hostUsage = new Map<string, UsageCache>();
   /** Provider usage of the host (`providers.listUsage`): shared by every run, read at most once at a time and reused for a short while. */
   private readonly usage = new UsageCache(async () => (await this.api().providers.listUsage()) as unknown as UsageSnapshot);
   /** Quota pacing of playbook steps: provider usage readings with their freshness, backoff and "continue anyway" overrides. */
@@ -3426,7 +3435,7 @@ export class Runtime {
   }
 
   private canPaceFallback(run: Run, step: Step): boolean {
-    return step.kind === "agent" && Boolean(step.role) && (step.paceOnHold ?? run.playbook.paceOnHold) === "fallback";
+    return step.kind === "agent" && !stepHost(step) && Boolean(step.role) && (step.paceOnHold ?? run.playbook.paceOnHold) === "fallback";
   }
 
   /** Admit just this step on an alternate while keeping the pending steps' usual demand. */
@@ -6548,12 +6557,50 @@ export class Runtime {
   }
 
   /** Agent settings of a step on another host, checked against that host's providers. */
-  private async remoteStepConfig(run: Run, step: Step, api: PaseoApi, override?: ModelChoice): Promise<AgentConfig> {
-    const [primary] = await this.stepCandidates(run, step);
+  private async remoteStepConfig(run: Run, step: Step, api: PaseoApi, primary: StepTarget, override?: ModelChoice): Promise<AgentConfig> {
     return this.onHostChecks(async (failed) => {
-      const chosen = override ? overrideTarget(primary!, await this.checkModel(override, false, api, failed)) : primary!;
+      const chosen = override ? overrideTarget(primary, await this.checkModel(override, false, api, failed)) : primary;
       return this.configForStepTarget(step, chosen, null, api, failed);
     });
+  }
+
+  /** The targets of a step on its host, with what keeps each from being used there now. `blocks` is empty when the host does not say. */
+  private async remoteTargets(run: Run, step: Step, host: StepHost): Promise<{ targets: StepTarget[]; free: StepTarget | undefined; blocks: Map<string, UsageBlock> }> {
+    const own = await this.stepCandidates(run, step);
+    // A host that only the route names has the route's target: the tier's were not meant for it.
+    const routed = step.agent.host && sameHost(step.agent.host, host) ? undefined : this.routedStepModel(run, step);
+    const targets = routed ? [overrideTarget(own[0]!, routed)] : own;
+    const blocks = run.playbook.usageCheck ? await this.hostUsageBlocks(host, run.playbook.usageThreshold, targets) : new Map<string, UsageBlock>();
+    const marked = engine.activeExhausted(engine.hostMarks(run, host.serverId));
+    return { targets, blocks, free: targets.find((target) => target.model && !marked.includes(targetName(target)) && !blocks.has(targetName(target))) };
+  }
+
+  /** `usageBlocks` with the usage the host itself reports. What cannot be read, or makes no sense, blocks nothing. */
+  private async hostUsageBlocks(host: StepHost, threshold: number, targets: StepTarget[]): Promise<Map<string, UsageBlock>> {
+    let cache = this.hostUsage.get(host.serverId);
+    if (!cache) {
+      cache = new UsageCache(async () => {
+        const read = this.hosts.api(host).then((api) => api.providers.listUsage());
+        return (await withinDeadline(read, REMOTE_USAGE_MS, host.serverId, "say how much of its quota is used")) as unknown as UsageSnapshot;
+      });
+      this.hostUsage.set(host.serverId, cache);
+    }
+    const snapshot = await cache.read();
+    return new Map(targets.flatMap((target) => {
+      try {
+        const block = usageBlock(snapshot, target.provider, target.model, threshold);
+        return block && typeof block.usedPct === "number" ? [[targetName(target), block] as const] : [];
+      } catch {
+        return [];
+      }
+    }));
+  }
+
+  /** Notes in the run's history the targets passed over because of the host's usage. */
+  private async noteHostUsageSkips(run: Run, step: Step, host: StepHost, skipped: Array<{ name: string; block: UsageBlock }>): Promise<string[]> {
+    const texts = skipped.map(({ name, block }) => `${name} skipped on host "${host.serverId}": ${hostText(block.window, 100)} at ${Math.round(block.usedPct)}% of its limit${block.resetsAt ? `, resets ${new Date(block.resetsAt).toLocaleString()}` : ""}`);
+    if (texts.length > 0) await this.store.mutate(run.id, (current) => texts.forEach((text) => engine.noteEvent(current, "provider_usage_skip", step.id, text, nowIso())));
+    return texts;
   }
 
   /** Runs checks against a host's providers. An error made of a read that failed carries that failure as its cause: the host did not answer, which is not the playbook's fault. */
@@ -6593,7 +6640,7 @@ export class Runtime {
   }
 
   /** startStepNow for a step on another host. A host that cannot take the step fails the attempt; nothing runs here instead. */
-  private async startRemoteStep(run: Run, step: Step, host: StepHost, brief: string, model?: ModelChoice): Promise<{ agentId: string; attempt: number; target: string }> {
+  private async startRemoteStep(run: Run, step: Step, host: StepHost, brief: string, model?: ModelChoice): Promise<{ agentId: string; attempt: number; target: string; skipped?: string[] }> {
     const stepId = step.id;
     this.refuseRemoteStep(run, step, host);
     const state = run.steps[stepId]!;
@@ -6615,10 +6662,23 @@ export class Runtime {
       return begun;
     });
     let target = chosen?.target ?? "";
+    let skipped: string[] = [];
     let agent: Awaited<ReturnType<Runtime["createRemoteStepAgent"]>>;
     try {
       await this.quietRemoteAgents(run.id, stepId, this.earlierRemoteAgents(run, stepId, attemptNo));
-      const config = await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, chosen));
+      const [primary, ...others] = await this.stepCandidates(run, step);
+      let first = primary!;
+      if (!chosen && others.length > 0) {
+        // The first target the host can use now; if there is none, the primary, which then waits or fails as it does locally.
+        const { targets, free, blocks } = await this.remoteTargets(run, step, host);
+        first = free ?? first;
+        const passed = targets.slice(0, targets.findIndex((candidate) => targetName(candidate) === targetName(first)));
+        skipped = await this.noteHostUsageSkips(run, step, host, passed.flatMap((candidate) => {
+          const block = blocks.get(targetName(candidate));
+          return block ? [{ name: targetName(candidate), block }] : [];
+        }));
+      }
+      const config = await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, first, chosen));
       target = config.provider;
       const live = this.store.get(run.id);
       if (!live || !isStepLive(live, stepId) || isPaused(live) || live.steps[stepId]?.status !== "ready") {
@@ -6655,7 +6715,7 @@ export class Runtime {
       if (previous && !previous.host) await this.archiveStepAgent(previous.agentId);
       for (const earlier of this.earlierRemoteAgents(run, stepId, attemptNo)) await this.stopRemoteAgent(earlier.agentId, { host: earlier.host, runId: run.id }, true);
     }
-    return { agentId: agent.id, attempt: started.attempt.n, target };
+    return { agentId: agent.id, attempt: started.attempt.n, target, ...(skipped.length > 0 ? { skipped } : {}) };
   }
 
   /** The host and run of a step agent that runs on another host; null for an agent of this daemon. */
@@ -7047,8 +7107,9 @@ export class Runtime {
         (provider === DEFAULT_PROVIDER ? DEFAULT_MODEL : undefined);
       return { target, provider, model, explicitMode: index > 0 && target.mode !== undefined };
     });
-    // A step on another host has one target: usage and quota marks are this daemon's.
-    if (stepHost(step)) return own.slice(0, 1);
+    const host = stepHost(step);
+    // On another host: the targets of the tier that names it. `providers.fallback` lists what this daemon has, and another tier's targets were not meant for that host.
+    if (host) return step.agent.host && sameHost(step.agent.host, host) ? own : own.slice(0, 1);
     return [...own, ...providerFallbacks(own, run.playbook.fallback ?? [])];
   }
 
@@ -7975,6 +8036,7 @@ export class Runtime {
     const host = attempt.host!;
     if (isUnstartedAttempt(attempt.agentId)) throw new UserError(`step "${stepId}" has no agent to nudge: it could not start on its host. Apply its failure with complete_step`);
     if (!isStepLive(run, stepId)) throw new UserError(`step "${stepId}" can no longer change: run ${run.id} is ${run.status}`);
+    if (attempt.waiting && !model) throw new UserError(`step "${stepId}" waits for tokens until ${attempt.waiting.until}: the plugin restarts it by itself then. To go on now, nudge it with another model`);
     // Before the attempt is reopened: an unreachable host changes nothing.
     const api = await this.hosts.api(host).catch((error: unknown) => {
       throw new UserError(errorText(error));
@@ -8054,7 +8116,8 @@ export class Runtime {
     if (attempt.n !== previous.n || attempt.agentId !== previous.agentId) throw new UserError(`step "${stepId}" changed meanwhile: look at it again`);
     if (attempt.report) throw new UserError(`step "${stepId}" attempt ${attempt.n} already reported ${attempt.report.outcome}: call complete_step (or nudge_step without model)`);
     const host = attempt.host!;
-    const config = await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, model));
+    const [primary] = await this.stepCandidates(run, step);
+    const config = await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, primary!, model));
     const agent = await this.createRemoteStepAgent(run, step, host, attempt.n, config);
     const oldAgent = attempt.agentId;
     await this.replaceAttemptAgent(runId, stepId, attempt, agent.id, current => {
@@ -8789,7 +8852,9 @@ export class Runtime {
       const reason = turnEnd === "failed" && page ? failureText(page.entries as never) : turnEnd === "completed" ? lastMessage : null;
       outOfTokens = turnEnd === "failed" ? isQuotaError(reason) : isQuotaMessage(reason);
       if (outOfTokens && !isPaused(run)) {
-        if (await this.failOverStep(runId, found.stepId, agentId, reason ?? "", { canWait, attemptNo: found.attempt.n })) return;
+        if (found.attempt.host) {
+          if (await this.failOverRemoteStep(runId, found.stepId, agentId, reason ?? "", { canWait, resuming: false })) return;
+        } else if (await this.failOverStep(runId, found.stepId, agentId, reason ?? "", { canWait, attemptNo: found.attempt.n })) return;
       }
       if (turnEnd === "completed" && !outOfTokens && !found.attempt.reminded && !isPaused(run) && (await (found.attempt.host
         ? this.remindRemoteStep(runId, found.stepId, agentId, found.attempt.n, remoteProblem ?? undefined)
@@ -8812,7 +8877,7 @@ export class Runtime {
     const report = this.store.get(runId)!.steps[ended.stepId]!.attempts.at(-1)!.report;
     const head = `step "${ended.stepId}" attempt ${ended.attempt.n}`;
     const line = !report && outOfTokens
-      ? `${head} ended (${turnEnd}) without reporting: its provider ${ended.attempt.target || "(unknown)"} is out of tokens and no fallback of its role is available.${lastMessage ? ` Last message: ${lastMessage.slice(0, 500)}` : ""} Move it to another model: nudge_step with model (a provider/model from list_providers and list_models; the same attempt, no retry used), or wait for the reset and nudge_step it without model. To avoid this, set providers.fallback in defaults/main.yaml.`
+      ? `${head} ended (${turnEnd}) without reporting: its provider ${ended.attempt.target || "(unknown)"} is out of tokens${ended.attempt.host ? ` on host "${ended.attempt.host.serverId}"` : ""} and no fallback of its role is available.${lastMessage ? ` Last message: ${lastMessage.slice(0, 500)}` : ""} Move it to another model: nudge_step with model (a provider/model from list_providers and list_models; the same attempt, no retry used), or wait for the reset and nudge_step it without model. To avoid this, ${ended.attempt.host ? "give its tier several targets with the same host" : "set providers.fallback"} in defaults/main.yaml.`
       : report
       ? `${reportedLine(ended.stepId, ended.attempt.n, report)}${turnEnd === "timeout" ? " If its work is in fact done, nudge_step it to report: its report replaces the timeout failure. Or call complete_step with the outputs from its conversation." : ""}`
       : ended.attempt.reminded
@@ -8843,8 +8908,6 @@ export class Runtime {
     const run = this.store.get(runId);
     const attempt = run?.steps[stepId]?.attempts.at(-1);
     if (!run || !attempt || attempt.agentId !== agentId || !attempt.target || isAgentlessAttempt(agentId)) return false;
-    // One target, on one host: the failure goes to the manager.
-    if (attempt.host) return false;
     const step = engine.stepDef(run, stepId);
     if (step.kind !== "agent" || !step.role) return false;
     this.guardDispatch(runId, stepId, agentId, options.attemptNo);
@@ -8941,6 +9004,77 @@ export class Runtime {
     return true;
   }
 
+  /** `failOverStep` for a step on another host: the next target of its tier, on the same host. True: the attempt goes on, waits, or its failure is recorded. */
+  private async failOverRemoteStep(runId: string, stepId: string, agentId: string, reason: string, { canWait, resuming }: { canWait: boolean; resuming: boolean }): Promise<boolean> {
+    const run = this.store.get(runId);
+    const attempt = this.remoteAttempt(runId, stepId, agentId);
+    if (!run || !attempt?.target) return false;
+    const { host, target: exhausted } = attempt;
+    const step = engine.stepDef(run, stepId);
+    // The definition now names another host: this attempt has nowhere to go on.
+    if (!step.role || !stepHost(step) || !sameHost(stepHost(step)!, host)) return false;
+    const why = hostText(reason, 200);
+    const probe = structuredClone(run);
+    if (!resuming) engine.markHostTarget(probe, host.serverId, exhausted, nowIso());
+    const { targets, free, blocks } = await this.remoteTargets(probe, step, host);
+    if (!this.remoteAttempt(runId, stepId, agentId)) return true;
+    if (!free) {
+      if (run.playbook.onExhausted === "wait" && canWait) {
+        const backs = targets
+          .map((target) => (blocks.get(targetName(target))?.resetsAt ? Date.parse(blocks.get(targetName(target))!.resetsAt!) : engine.exhaustedUntil(engine.hostMarks(probe, host.serverId), [targetName(target)])))
+          .filter((time): time is number => time !== null && Number.isFinite(time));
+        // A reset date is the host's word: one that is far away is looked at again before.
+        const resetAt = backs.length > 0 ? Math.min(...backs, Date.now() + REMOTE_WAIT_MAX_MS) : null;
+        const waiting = await this.store.mutate(runId, (current) => {
+          if (!resuming) engine.markHostTarget(current, host.serverId, exhausted, nowIso());
+          return engine.startWaiting(current, stepId, { target: `${exhausted} on host "${host.serverId}"`, reason: why, now: nowIso(), resetAt });
+        });
+        if (waiting) {
+          this.armWait(this.store.get(runId)!, stepId);
+          if (!attempt.waiting) {
+            const until = this.store.get(runId)!.steps[stepId]!.attempts.at(-1)!.waiting!.until;
+            await this.enqueue(runId, [`step "${stepId}" attempt ${attempt.n}: every target of its tier is out of tokens on host "${host.serverId}"; the plugin waits and restarts the attempt there with the same brief at ${new Date(until).toLocaleString()} (no retry used)${run.playbook.maxWaitMs ? `, giving up after ${humanDuration(run.playbook.maxWaitMs)} in all` : ""}. Nothing to do: do not nudge or complete it; you are woken when it reports or fails.`]);
+            await this.deliver(runId);
+          }
+          return true;
+        }
+      }
+      await this.store.mutate(runId, (current) => {
+        engine.markHostTarget(current, host.serverId, exhausted, nowIso());
+        engine.noteEvent(current, "provider_exhausted", stepId, `${exhausted} is out of tokens on host "${host.serverId}" (${why}); no other target of its tier is left there`, nowIso());
+        const last = engine.currentAttempt(current, stepId);
+        if (last) last.waiting = null;
+      });
+      return false;
+    }
+    let agent: Awaited<ReturnType<Runtime["createRemoteStepAgent"]>>;
+    let config: AgentConfig;
+    try {
+      config = await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, free));
+      agent = await this.createRemoteStepAgent(run, step, host, attempt.n, config);
+    } catch (error) {
+      if (this.disposed || !this.remoteAttempt(runId, stepId, agentId)) return true;
+      await this.store.mutate(runId, (current) => {
+        engine.markHostTarget(current, host.serverId, exhausted, nowIso());
+        current.steps[stepId]!.attempts.at(-1)!.waiting = null;
+      });
+      await this.failRemoteStep(runId, stepId, agentId, `${exhausted} is out of tokens on host "${host.serverId}", and ${targetName(free)} could not take over: ${hostText(errorText(error), HOST_ERROR_MAX)}`);
+      return true;
+    }
+    if (!this.remoteAttempt(runId, stepId, agentId)) {
+      await this.stopRemoteAgent(agent.id, { host, runId }, true);
+      return true;
+    }
+    await this.replaceAttemptAgent(runId, stepId, attempt, agent.id, (current) => {
+      engine.failOverHostedAttempt(current, stepId, { serverId: host.serverId, target: exhausted, agentId: agent.id, newTarget: config.provider, now: nowIso(), reason: why, resumed: resuming });
+    });
+    const handover = `A previous agent of this attempt (agent ${agentId}, on ${exhausted}) ran out of tokens; you take over on ${config.provider}. Check what it already did (git log, git status, the PRs) before redoing work.`;
+    // A prompt that could not be sent is recorded there, as the step's failure or by following the agent.
+    await this.takeOverRemoteStep(runId, stepId, host, agentId, agent, [attempt.prompt, handover, REMOTE_RESULT_RULE].join("\n\n"))
+      .catch((error: unknown) => console.error(`[playbooks] could not brief ${agent.id}:`, errorText(error)));
+    return true;
+  }
+
   /** Schedules the restart of an attempt that waits for tokens (`attempt.waiting.until`). */
   private armWait(run: Run, stepId: string): void {
     const attempt = run.steps[stepId]?.attempts.at(-1);
@@ -8966,7 +9100,9 @@ export class Runtime {
       this.timers.set(agentId, timer);
       return;
     }
-    if (await this.failOverStep(runId, stepId, agentId, "tokens still out", { resuming: true, attemptNo: attempt.n })) return;
+    if (attempt.host) {
+      if (await this.failOverRemoteStep(runId, stepId, agentId, "tokens still out", { canWait: true, resuming: true })) return;
+    } else if (await this.failOverStep(runId, stepId, agentId, "tokens still out", { resuming: true, attemptNo: attempt.n })) return;
     // No wait left (max_wait spent, or the new agent could not start): the failure goes to the manager.
     await this.store.mutate(runId, (current) => {
       const last = engine.currentAttempt(current, stepId);

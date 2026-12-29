@@ -147,8 +147,16 @@ steps:
     expect(await bad("{ provider: 3, host: { serverId: s, cwd: /r } }")).toMatch(/tiers\.gpu: provider: /);
   });
 
-  it("a tier with several targets, and providers.fallback entries", async () => {
-    expect(await errorsOf(one("{ name: implementer }"), "tiers:\n  gpu:\n    - { provider: claude, model: m, host: { serverId: s, cwd: /r } }\n    - { provider: codex, model: n }\n")).toMatch(/tiers\.gpu: `host` does not go in a tier with several targets/);
+  it("a tier whose targets do not all name the same host and cwd", async () => {
+    const pair = (a: string, b: string) => errorsOf(one("{ name: implementer }"), `tiers:\n  gpu:\n    - { provider: claude, model: m${a} }\n    - { provider: codex, model: n${b} }\n`);
+    const at = (serverId: string, cwd: string) => `, host: { serverId: ${serverId}, cwd: ${cwd} }`;
+    for (const [a, b] of [["", at("s", "/r")], [at("s", "/r"), ""], [at("s", "/r"), at("t", "/r")], [at("s", "/r"), at("s", "/other")]]) {
+      expect(await pair(a!, b!)).toMatch(/tiers\.gpu: every target of a tier with a `host` must name the same one/);
+    }
+    expect(await pair(at("s", "/r"), at("s", "/r"))).toBe("");
+  });
+
+  it("providers.fallback entries", async () => {
     expect(await errorsOf(one("{ name: implementer }"), "providers: { fallback: [{ provider: claude, model: m, host: { serverId: s, cwd: /r } }] }\n")).toMatch(/providers\.fallback/);
   });
 

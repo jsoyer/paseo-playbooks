@@ -1302,8 +1302,11 @@ async function loadDefaults(root: string, relDir: string): Promise<{ defaults: R
     if (!ID.test(name)) errors.push(`${rel}: tiers.${name}: invalid name (lowercase letters, digits, - and _)`);
     if (Array.isArray(tier)) {
       const [first, ...rest] = tier;
-      if (rest.length > 0 && tier.some((target) => target.host)) errors.push(`${rel}: tiers.${name}: \`host\` does not go in a tier with several targets: an attempt cannot fail over from one host to another. Give the host its own single-target tier`);
-      tiers[name] = rest.length > 0 ? { ...first, fallback: rest } : { ...first };
+      if (tier.some((target) => target.host?.serverId !== first!.host?.serverId || target.host?.cwd !== first!.host?.cwd)) {
+        errors.push(`${rel}: tiers.${name}: every target of a tier with a \`host\` must name the same one (\`serverId\` and \`cwd\`): an attempt cannot fail over from one host to another`);
+      }
+      // The host is the tier's: its other targets run there too.
+      tiers[name] = rest.length > 0 ? { ...first, fallback: rest.map(({ host: _host, ...target }) => target) } : { ...first };
     } else tiers[name] = tier;
   }
   const fail = (message: string) => errors.push(`${rel}: ${message}`);
@@ -2739,7 +2742,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (step.kind === "agent") {
       const hosted = stepHost(step) !== null;
       if (hosted && roleStep?.reentry?.reuse_agent) err(`${where}: role.reentry.reuse_agent: a step with a \`host\` gets a new agent for each attempt; remove it`);
-      if (hosted && step.paceOnHold === "fallback") err(`${where}: role.pacing.on_hold: a step with a \`host\` has a single target and no fallback; remove it`);
+      if (hosted && step.paceOnHold === "fallback") err(`${where}: role.pacing.on_hold: the pace it is about is the one of the local quota, which never holds a step with a \`host\`; remove it`);
       step.reuseAgentOnReentry = !hosted && (roleStep?.reentry?.reuse_agent ?? true);
     }
     const archiveAgents = roleStep?.archive_agents ?? defaults.role?.archive_agents;

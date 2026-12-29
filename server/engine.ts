@@ -846,6 +846,34 @@ export function markTarget(run: Run, target: string, now: string): void {
   run.exhausted = [...run.exhausted.filter((entry) => entry.target !== target), { target, at: now }];
 }
 
+/** `markTarget` for a target used on another host. */
+export function markHostTarget(run: Run, serverId: string, target: string, now: string): void {
+  run.hostExhausted = [...(run.hostExhausted ?? []).filter((entry) => entry.serverId !== serverId || entry.target !== target), { serverId, target, at: now }];
+}
+
+/** The marks of one host, in the shape `activeExhausted` and `exhaustedUntil` read. */
+export function hostMarks(run: Run, serverId: string): Pick<Run, "exhausted" | "playbook"> {
+  return { playbook: run.playbook, exhausted: (run.hostExhausted ?? []).filter((entry) => entry.serverId === serverId) };
+}
+
+/** `failOverAttempt` for an attempt on another host, where the new agent runs too. */
+export function failOverHostedAttempt(run: Run, stepId: string, input: { serverId: string; target: string; agentId: string; newTarget: string; now: string; reason: string; resumed: boolean }): void {
+  guardPlanning(run, stepId);
+  requireReview(run, stepId, input.now, true);
+  const attempt = currentAttempt(run, stepId)!;
+  if (input.resumed) {
+    log(run, input.now, "provider_resumed", stepId, `attempt ${attempt.n} restarts on ${input.newTarget} on host "${input.serverId}" after waiting for tokens`);
+  } else {
+    markHostTarget(run, input.serverId, input.target, input.now);
+    log(run, input.now, "provider_exhausted", stepId, `${input.target} is out of tokens on host "${input.serverId}" (${input.reason}); attempt ${attempt.n} moves to ${input.newTarget} there`);
+  }
+  attempt.waiting = null;
+  setAttemptAgent(attempt, { agentId: input.agentId, target: input.newTarget, at: input.now, why: input.resumed ? "resumed" : "failover" });
+  attempt.reminded = false;
+  attempt.silenceReminded = false;
+  attempt.reopenedAt = input.now;
+}
+
 /** The targets still skipped at `nowMs`: marked less than the playbook's `exhaustedForMs` ago. */
 export function activeExhausted(run: Pick<Run, "exhausted"> & { playbook: Pick<Run["playbook"], "exhaustedForMs"> }, nowMs: number = Date.now()): string[] {
   return run.exhausted.filter((entry) => nowMs - Date.parse(entry.at) < run.playbook.exhaustedForMs).map((entry) => entry.target);
