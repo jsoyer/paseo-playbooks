@@ -28,4 +28,9 @@ answer to a prompt it had never seen.
 ## Consequences
 
 - Agents on other hosts see the line at the end of each message. It means nothing to them.
-- Reminders to report are not saved: they follow a turn without a result, so there is none to take by mistake.
+- The reminder to report is one of these prompts too: when only its answer was lost, the turn it starts is still followed. One that surely
+  never left ends the step without a result, as before. A decider's reminder is not: any error there hands the gate to a human.
+- The end of a turn and a prompt that is being saved exclude each other: a result is only recorded, in the same write that looks, when
+  nothing is owed. A nudge that comes later waits until the result is recorded, and applies to what the step is then.
+- An agent created to take over (another model, a fallback, a refused reuse) only does so when the attempt is still what it was, looked at
+  in the write that hands it over. Otherwise the new agent is archived on its host, and the cancel, report or completion stands.

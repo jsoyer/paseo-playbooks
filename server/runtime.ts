@@ -124,6 +124,9 @@ class RemoteAgentBusyError extends UserError {
   }
 }
 
+/** The step changed while an agent was created to take over its attempt: that agent is not used. */
+class StepChangedError extends UserError {}
+
 /** A step could not run on its host: its attempt is already recorded as failed, so its retries decide what follows. */
 class RemoteStepError extends UserError {}
 
@@ -1492,7 +1495,9 @@ export class Runtime {
       });
       this.guardDispatch(runId, stepId, replacement, previous.n);
     } catch (error) {
-      await this.archiveStepAgent(replacement).catch(() => undefined);
+      // On its own host: a run that was canceled meanwhile no longer knows where the new agent is.
+      if (previous.host) await this.stopRemoteAgent(replacement, { host: previous.host, runId }, true);
+      else await this.archiveStepAgent(replacement).catch(() => undefined);
       throw error;
     }
     this.clearTimeout(previous.agentId);
@@ -7043,8 +7048,7 @@ export class Runtime {
     await this.quietRemoteAgents(run.id, step.id, host, [{ agentId: agent.id, host }]);
     const fresh = await this.createRemoteStepAgent(run, step, host, attempt.n, config);
     await this.replaceAttemptAgent(run.id, step.id, attempt, fresh.id, (current) => {
-      const last = engine.currentAttempt(current, step.id);
-      if (current.steps[step.id]!.status !== "running" || last?.agentId !== agent.id) throw new UserError(`step "${step.id}" changed while its agent was starting`);
+      const last = this.unchangedAttempt(current, step.id, attempt, ["running"]);
       engine.setAttemptAgent(last, { agentId: fresh.id, target: config.provider, at: nowIso(), why });
       if (context) last.reentryContext = context;
       this.owe(run.id, step.id, last, `${last.prompt}\n\n${REMOTE_RESULT_RULE}`);
@@ -7074,6 +7078,19 @@ export class Runtime {
     const state = this.disposed ? undefined : this.store.get(runId)?.steps[stepId];
     const attempt = state?.attempts.at(-1);
     return state?.status === "running" && attempt?.agentId === agentId && attempt.host ? { ...attempt, host: attempt.host } : null;
+  }
+
+  /**
+   * The hosted attempt another agent is to take over, looked at inside the write that hands it over: creating that agent took time, in
+   * which the step may have been canceled, completed, reported or prompted.
+   */
+  private unchangedAttempt(run: Run, stepId: string, previous: Attempt, statuses: string[]): Attempt {
+    const state = run.steps[stepId];
+    const last = state?.attempts.at(-1);
+    if (!last || !isStepLive(run, stepId) || !statuses.includes(state!.status) || last.n !== previous.n || last.agentId !== previous.agentId || last.report || last.prompts !== previous.prompts) {
+      throw new StepChangedError(`step "${stepId}" changed while its agent was starting: look at it again`);
+    }
+    return last;
   }
 
   /**
@@ -7531,20 +7548,25 @@ export class Runtime {
     }
     if (!this.remoteAttempt(runId, stepId, agentId)) return;
     if (this.promptedSince(agentId, sent)) return this.watchRemoteStep(runId, stepId, agentId);
+    let superseded = false;
     await this.recordRemoteEnd(agentId, async () => {
       let problem = result && !result.ok ? result.error : assessed?.problem ?? null;
-      if (result) {
-        await this.store.mutate(runId, (current) => {
-          const last = current.steps[stepId]?.attempts.at(-1);
-          if (current.steps[stepId]?.status !== "running" || last?.agentId !== agentId) return;
-          // What an earlier turn said of its branch goes with that turn.
-          delete last.branch;
-          delete last.branchCheck;
-          if (assessed?.branch !== undefined) last.branch = assessed.branch;
-          if (assessed?.check) last.branchCheck = assessed.check;
-          if (assessed?.check?.result === "unverified") engine.noteEvent(current, "remote_branch_unverified", stepId, `branch "${assessed.branch}" of attempt ${last.n} could not be checked: ${assessed.check.detail}`, nowIso());
-        });
-      }
+      const mine = await this.store.mutate(runId, (current) => {
+        const last = current.steps[stepId]?.attempts.at(-1);
+        if (current.steps[stepId]?.status !== "running" || last?.agentId !== agentId) return false;
+        // A nudge whose write was queued before this one: its turn follows. One queued after it finds `remoteEnds`, and waits.
+        superseded = (turnEnd !== "lost" && last.owed !== undefined) || this.promptedSince(agentId, sent);
+        if (superseded) return false;
+        if (!result) return true;
+        // What an earlier turn said of its branch goes with that turn.
+        delete last.branch;
+        delete last.branchCheck;
+        if (assessed?.branch !== undefined) last.branch = assessed.branch;
+        if (assessed?.check) last.branchCheck = assessed.check;
+        if (assessed?.check?.result === "unverified") engine.noteEvent(current, "remote_branch_unverified", stepId, `branch "${assessed.branch}" of attempt ${last.n} could not be checked: ${assessed.check.detail}`, nowIso());
+        return true;
+      });
+      if (!mine) return;
       if (result?.ok && !problem) {
         try {
           await this.report(agentId, result.report);
@@ -7559,6 +7581,7 @@ export class Runtime {
       }
       await this.onStepTurnEnded(runId, agentId, turnEnd, true, false, problem);
     });
+    if (superseded) this.watchRemoteStep(runId, stepId, agentId);
   }
 
   /** Everything wrong with a remote result, told at once since the agent is asked only once more (null when it can be recorded), and its branch as far as it can be told. */
@@ -8572,7 +8595,9 @@ export class Runtime {
       if (ask) throw new UserError(`step "${stepId}" asks (${ask.id}): answer it through its ask with resume, never with nudge_step`);
       throw new UserError(`step "${stepId}" is ${state.status}; only a running or reported step can be nudged`);
     }
-    await this.store.mutate(runId, (current) => {
+    const saved = await this.store.mutate(runId, (current) => {
+      // The end of its turn is being recorded since: the nudge applies to what the step is then.
+      if (this.remoteEnds.has(attempt.agentId)) return false;
       // The agent works again: its next turn end reports again (after a timeout, its report replaces the timeout failure).
       if (before) engine.reopenAttempt(current, stepId, nowIso());
       const reopened = engine.currentAttempt(current, stepId)!;
@@ -8581,7 +8606,9 @@ export class Runtime {
       this.withdrawnStops.add(attempt.agentId);
       this.dropRemoteStop(current, attempt.agentId);
       this.owe(runId, stepId, reopened, `${message}\n\n${REMOTE_RESULT_RULE}`);
+      return true;
     });
+    if (!saved) return this.nudgeRemoteStep(runId, stepId, message, byHuman, model);
     if (before) this.armTimeout(this.store.get(runId)!, stepId);
     const ref = api.agents.ref(attempt.agentId);
     try {
@@ -8652,6 +8679,7 @@ export class Runtime {
     const agent = await this.createRemoteStepAgent(run, step, host, attempt.n, config);
     const oldAgent = attempt.agentId;
     await this.replaceAttemptAgent(runId, stepId, attempt, agent.id, current => {
+      this.unchangedAttempt(current, stepId, attempt, ["running", "reported"]);
       engine.moveAttempt(current, stepId, { agentId: agent.id, target: config.provider ?? "", now: nowIso() });
       const handover = `A previous agent of this attempt (agent ${oldAgent}, on ${attempt.target || "another model"}) stopped before reporting; you take over on ${config.provider}. Check what it already did (git log, git status, the PRs) before redoing work.`;
       this.owe(runId, stepId, engine.currentAttempt(current, stepId)!, [attempt.prompt, handover, message.trim() ? `Message from the Playbook Manager:\n${message.trim()}` : "", REMOTE_RESULT_RULE].filter(Boolean).join("\n\n"));
@@ -9604,11 +9632,17 @@ export class Runtime {
       await this.stopRemoteAgent(agent.id, { host, runId }, true);
       return true;
     }
-    await this.replaceAttemptAgent(runId, stepId, attempt, agent.id, (current) => {
+    const moved = await this.replaceAttemptAgent(runId, stepId, attempt, agent.id, (current) => {
+      this.unchangedAttempt(current, stepId, attempt, ["running"]);
       engine.failOverHostedAttempt(current, stepId, { serverId: host.serverId, target: exhausted, agentId: agent.id, newTarget: config.provider, now: nowIso(), reason: why, resumed: resuming });
       const handover = `A previous agent of this attempt (agent ${agentId}, on ${exhausted}) ran out of tokens; you take over on ${config.provider}. Check what it already did (git log, git status, the PRs) before redoing work.`;
       this.owe(runId, stepId, engine.currentAttempt(current, stepId)!, [attempt.prompt, handover, REMOTE_RESULT_RULE].join("\n\n"));
+    }).then(() => true, (error: unknown) => {
+      if (error instanceof StepChangedError) return false;
+      throw error;
     });
+    // A result recorded meanwhile is what this turn ends with.
+    if (!moved) return !this.remoteAttempt(runId, stepId, agentId)?.report;
     // A prompt that could not be sent is recorded there, as the step's failure or by following the agent.
     await this.takeOverRemoteStep(runId, stepId, host, agentId, agent)
       .catch((error: unknown) => console.error(`[playbooks] could not brief ${agent.id}:`, errorText(error)));
@@ -9683,14 +9717,27 @@ export class Runtime {
     };
     const host = waiting()?.host;
     if (!host) return false;
-    await this.store.mutate(runId, (current) => void (current.steps[stepId]!.attempts.at(-1)!.reminded = true));
     try {
       const agent = (await this.hosts.api(host)).agents.ref(agentId);
-      if (!waiting()) return false;
-      await agent.send(remoteReportReminder(stepId, problem));
+      const saved = await this.store.mutate(runId, (current) => {
+        const last = current.steps[stepId]?.attempts.at(-1);
+        if (current.steps[stepId]?.status !== "running" || last?.agentId !== agentId || last.n !== attemptNo || !isActive(current) || isPaused(current)) return false;
+        last.reminded = true;
+        this.owe(runId, stepId, last, remoteReportReminder(stepId, problem));
+        return true;
+      });
+      if (!saved) return false;
+      // Paused at this very moment: it is saved, and sent once the run goes on.
+      if (waiting()) await this.sendOwed(runId, stepId, agent);
     } catch (error) {
       console.error(`[playbooks] could not remind step "${stepId}" of ${runId} to report on its host:`, hostText(errorText(error)));
-      return false;
+      const owed = this.remoteAttempt(runId, stepId, agentId)?.owed;
+      // Surely not sent, or not even saved: the turn ends without a result. Else whoever follows the agent finds out whether it arrived.
+      if (!owed) return false;
+      if (neverSent(error) || refusedByHost(error)) {
+        await this.clearOwed(runId, stepId, owed);
+        return false;
+      }
     }
     this.armTimeout(this.store.get(runId)!, stepId);
     this.watchRemoteStep(runId, stepId, agentId);
