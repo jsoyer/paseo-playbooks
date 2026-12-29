@@ -198,13 +198,14 @@ tiers:
 - Its tier may list several targets when all of them name the same `host` (`serverId` and `cwd`). Out of tokens, or over the usage
   threshold as that host reports it, the attempt goes on with the next one **on that host**, never elsewhere. `on_exhausted: wait` works.
   Marks are kept per host in `run.hostExhausted`. `providers.fallback` does not apply: it lists what the plugin's own daemon has.
-- Agent reuse does not apply.
+- Each attempt gets a new agent, unless the step says `reentry: { reuse_agent: true }`. The previous attempt's conversation then goes on
+  when its host still shows that agent as this step's, idle and with the same settings; else a fresh agent starts and the history says why.
 - Its tokens are counted, marked with its host. The local quota neither holds the step nor counts what it spends; the limits of
   running steps and playbooks (`rate_limits`) still count it.
 
 Refused when the playbook loads: a `host` in an inline `agent` block or in `providers.fallback`; a tier whose targets do not all name the same host; and a
-step with a `host` in a playbook with `isolation: { mode: worktree }` or a singleton, with a `readonly` role, after a plan review, with
-`reentry: { reuse_agent: true }` or `pacing: { on_hold: fallback }`. A manager, a gate decider and a Project Playbooks Manager cannot use such a tier.
+step with a `host` in a playbook with `isolation: { mode: worktree }` or a singleton, with a `readonly` role, after a plan review, or with
+`pacing: { on_hold: fallback }`. A manager, a gate decider and a Project Playbooks Manager cannot use such a tier.
 
 A tier may also be a list of targets (`provider`, `model`, `mode`, `thinking` each): the first is the
 primary, the rest are fallbacks. When a step agent's turn fails because its provider is out of tokens

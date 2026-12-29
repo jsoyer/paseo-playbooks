@@ -2741,9 +2741,9 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (notify === true && step.kind !== "gate") step.notify = true;
     if (step.kind === "agent") {
       const hosted = stepHost(step) !== null;
-      if (hosted && roleStep?.reentry?.reuse_agent) err(`${where}: role.reentry.reuse_agent: a step with a \`host\` gets a new agent for each attempt; remove it`);
       if (hosted && step.paceOnHold === "fallback") err(`${where}: role.pacing.on_hold: the pace it is about is the one of the local quota, which never holds a step with a \`host\`; remove it`);
-      step.reuseAgentOnReentry = !hosted && (roleStep?.reentry?.reuse_agent ?? true);
+      // On another host only when it is written: its agent stays there, idle, until the run ends.
+      step.reuseAgentOnReentry = roleStep?.reentry?.reuse_agent ?? !hosted;
     }
     const archiveAgents = roleStep?.archive_agents ?? defaults.role?.archive_agents;
     if (archiveAgents !== undefined && !isGate && !isScript) step.archiveAgents = archiveAgents;

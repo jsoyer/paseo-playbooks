@@ -39,7 +39,7 @@ type Item = { item: { type: string; text: string } };
 type Status = "idle" | "error" | "permission" | "timeout";
 export interface PermissionRequest { id: string; name: string; kind: string; input?: unknown }
 export interface PermissionAnswer { agentId: string; requestId: string; behavior: string; message?: string }
-interface FakeAgent { usage?: Record<string, number>; labels: Record<string, string>; pending: PermissionRequest[]; id: string; options?: Record<string, unknown>; status: string; archivedAt: string | null; entries: Item[]; sent: string[]; reloads: number; finish: Array<(status: Status) => void>; ended: Status[] }
+interface FakeAgent { /** Why it takes no prompt. */ refuses?: string | Error; /** Fields its snapshot shows instead of its own. */ shown?: Record<string, unknown>; usage?: Record<string, number>; labels: Record<string, string>; pending: PermissionRequest[]; id: string; options?: Record<string, unknown>; status: string; archivedAt: string | null; entries: Item[]; sent: string[]; reloads: number; finish: Array<(status: Status) => void>; ended: Status[] }
 
 /** One daemon. A turn runs from `send` until the test ends it with `end`. */
 export function fakeDaemon(name: string) {
@@ -56,7 +56,13 @@ export function fakeDaemon(name: string) {
     agents.set(id, agent);
     return agent;
   };
-  const snapshot = (agent: FakeAgent) => ({ id: agent.id, status: agent.status, archivedAt: agent.archivedAt, provider: "claude", model: null, workspaceId: "ws", labels: agent.labels, ...(agent.usage ? { lastUsage: agent.usage } : {}), pendingPermissions: [...agent.pending] });
+  /** On the remote daemon, what the agent was created with. */
+  const configured = (agent: FakeAgent) => {
+    const config = agent.options?.config as { provider: string; modeId?: string; thinkingOptionId?: string } | undefined;
+    if (name !== "remote" || !config) return {};
+    return { provider: config.provider.split("/")[0]!, model: config.provider.split("/")[1]!, currentModeId: config.modeId ?? null, thinkingOptionId: config.thinkingOptionId ?? null, cwd: HOST.cwd, workspaceId: "remote-ws" };
+  };
+  const snapshot = (agent: FakeAgent) => ({ id: agent.id, status: agent.status, archivedAt: agent.archivedAt, provider: "claude", model: null, workspaceId: "ws", labels: agent.labels, ...configured(agent), ...(agent.usage ? { lastUsage: agent.usage } : {}), pendingPermissions: [...agent.pending], ...agent.shown });
   /** The agents of the project, one page at a time, as the SDK lists them: archived ones only when asked for. */
   const list = vi.fn(async (input: { filter?: { labels?: Record<string, string>; includeArchived?: boolean }; page?: { limit: number; cursor?: string } } = {}) => {
     guard();
@@ -77,6 +83,7 @@ export function fakeDaemon(name: string) {
     send: async (text: string) => {
       guard();
       const agent = agents.get(id)!;
+      if (agent.refuses) throw typeof agent.refuses === "string" ? new Error(agent.refuses) : agent.refuses;
       agent.sent.push(text);
       agent.entries.push({ item: { type: "user_message", text } });
       agent.status = "running";

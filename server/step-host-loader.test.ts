@@ -160,8 +160,10 @@ steps:
     expect(await errorsOf(one("{ name: implementer }"), "providers: { fallback: [{ provider: claude, model: m, host: { serverId: s, cwd: /r } }] }\n")).toMatch(/providers\.fallback/);
   });
 
-  it("agent reuse and pace fallback on the step", async () => {
-    expect(await errorsOf(one("{ name: implementer, agent: { tier: gpu }, reentry: { reuse_agent: true } }"))).toMatch(/role\.reentry\.reuse_agent/);
+  it("pace fallback on the step; agent reuse is accepted when it is written", async () => {
+    const reuse = async (role: string) => (await load(one(role))).playbook!.steps[0]!.reuseAgentOnReentry;
+    expect(await reuse("{ name: implementer, agent: { tier: gpu }, reentry: { reuse_agent: true } }")).toBe(true);
+    expect(await reuse("{ name: implementer, agent: { tier: gpu } }")).toBe(false);
     expect(await errorsOf(one("{ name: implementer, agent: { tier: gpu }, pacing: { on_hold: fallback } }"))).toMatch(/role\.pacing\.on_hold/);
     expect(await hostOf(one("{ name: implementer, agent: { tier: gpu }, reentry: { reuse_agent: false } }"))).toEqual(HOST);
   });

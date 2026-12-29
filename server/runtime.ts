@@ -148,6 +148,8 @@ const REMOTE_WAIT_MAX_MS = 7 * 86_400_000;
 
 /** One target of a step, resolved. */
 type StepTarget = { target: AgentTarget; provider: string; model: string | undefined; explicitMode: boolean };
+/** What `remoteReentry` decided: the agent to go on with, or why there is none. */
+interface RemoteReentry { context?: string; reason?: string; agent?: { id: string; send(text: string): Promise<unknown> } }
 const targetName = (target: Pick<StepTarget, "provider" | "model">) => `${target.provider}/${target.model}`;
 const sameHost = (a: StepHost, b: StepHost) => a.serverId === b.serverId && a.cwd === b.cwd;
 
@@ -6556,6 +6558,33 @@ export class Runtime {
     (timer as unknown as { unref?: () => void }).unref?.();
   }
 
+  /** With `reentry.reuse_agent: true`: the agent of the previous attempt, when its host shows it now as this step's own, idle and configured as this attempt wants it; else the reason for a fresh one. */
+  private async remoteReentry(run: Run, stepId: string, host: StepHost, config: AgentConfig, previous: Attempt | undefined): Promise<RemoteReentry> {
+    const context = createHash("sha256").update(canonicalJson([run.id, run.workspaceId, run.managerAgentId, stepId, host.serverId, host.cwd, config])).digest("hex");
+    if (!previous) return { context };
+    const fresh = (reason: string) => ({ context, reason });
+    if (previous.turnEnd !== "completed" || previous.infraFailure || isAgentlessAttempt(previous.agentId)) return fresh("the previous turn did not finish normally");
+    if (previous.reentryContext !== context || previous.target !== config.provider || !previous.host || !sameHost(previous.host, host)) return fresh("the host or agent configuration could not be matched");
+    const id = previous.agentId;
+    const stopping = this.archivedRemote.has(id) || run.remoteStops?.some((stop) => stop.agentId === id);
+    const read = stopping ? null : await this.hosts.repeatable(host, async (api) => {
+      const ref = api.agents.ref(id);
+      const prior = (await withinDeadline(ref.refresh(), REMOTE_USAGE_MS, host.serverId, `show agent ${id}`))?.agent;
+      return prior ? { ref, prior } : null;
+    });
+    if (!read) return fresh("the previous session is unavailable or busy");
+    const { ref, prior } = read;
+    if (prior.archivedAt || prior.status !== "idle" || prior.activeTurn || prior.pendingPermissions?.length || prior.backgroundWork?.count) return fresh("the previous session is unavailable or busy");
+    const place = (cwd: unknown) => (typeof cwd === "string" ? cwd.replace(/(?<=.)[\\/]+$/, "") : null);
+    if (prior.labels?.[RUN_LABEL] !== run.id || prior.labels?.[STEP_LABEL] !== stepId || place(prior.cwd) !== place(host.cwd)
+      || `${prior.provider}/${prior.model}` !== config.provider
+      || (config.modeId !== undefined && prior.currentModeId !== config.modeId)
+      || (config.thinkingOptionId !== undefined && prior.thinkingOptionId !== config.thinkingOptionId)) {
+      return fresh("the previous session's ownership or configuration changed");
+    }
+    return { context, agent: { id, send: (text) => ref.send(text) } };
+  }
+
   /** Agent settings of a step on another host, checked against that host's providers. */
   private async remoteStepConfig(run: Run, step: Step, api: PaseoApi, primary: StepTarget, override?: ModelChoice): Promise<AgentConfig> {
     return this.onHostChecks(async (failed) => {
@@ -6663,9 +6692,11 @@ export class Runtime {
     });
     let target = chosen?.target ?? "";
     let skipped: string[] = [];
-    let agent: Awaited<ReturnType<Runtime["createRemoteStepAgent"]>>;
+    let agent: { id: string; send(text: string): Promise<unknown> };
+    let config: AgentConfig;
+    let session: RemoteReentry = {};
     try {
-      await this.quietRemoteAgents(run.id, stepId, this.earlierRemoteAgents(run, stepId, attemptNo));
+      if (!step.reuseAgentOnReentry) await this.quietRemoteAgents(run.id, stepId, this.earlierRemoteAgents(run, stepId, attemptNo));
       const [primary, ...others] = await this.stepCandidates(run, step);
       let first = primary!;
       if (!chosen && others.length > 0) {
@@ -6678,13 +6709,17 @@ export class Runtime {
           return block ? [{ name: targetName(candidate), block }] : [];
         }));
       }
-      const config = await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, first, chosen));
+      config = await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, first, chosen));
       target = config.provider;
+      if (step.reuseAgentOnReentry) {
+        session = await this.remoteReentry(run, stepId, host, config, previous);
+        await this.quietRemoteAgents(run.id, stepId, this.earlierRemoteAgents(run, stepId, attemptNo).filter(({ agentId }) => agentId !== session.agent?.id));
+      }
       const live = this.store.get(run.id);
       if (!live || !isStepLive(live, stepId) || isPaused(live) || live.steps[stepId]?.status !== "ready") {
         throw new UserError(`step "${stepId}" is no longer waiting to start`);
       }
-      agent = await this.createRemoteStepAgent(run, step, host, attemptNo, config);
+      agent = session.agent ?? await this.createRemoteStepAgent(run, step, host, attemptNo, config);
     } catch (error) {
       // The host did not answer a check (`cause`): its fault, not the playbook's. A start the plugin's own stop cut is no failure.
       const unanswered = error instanceof UserError && error.cause !== undefined;
@@ -6696,14 +6731,40 @@ export class Runtime {
     }
     let started: engine.StartedStep;
     try {
-      started = await begin(agent.id, target, (attempt) => attempt.agents.push({ agentId: agent.id, target, at: attempt.startedAt, why: chosen ? "model" : "chain" }));
+      started = await begin(agent.id, target, (attempt) => {
+        attempt.agents.push({ agentId: agent.id, target, at: attempt.startedAt, why: session.agent ? "reentry" : chosen ? "model" : "chain" });
+        if (session.context) attempt.reentryContext = session.context;
+      });
     } catch (error) {
-      await this.stopRemoteAgent(agent.id, { host, runId: run.id }, true);
+      if (!session.agent) await this.stopRemoteAgent(agent.id, { host, runId: run.id }, true);
       throw error;
     }
+    const noteReentry = (type: "step_reentry_fallback" | "step_reentry_resumed", detail: string) => this.store.mutate(run.id, (current) => engine.noteEvent(current, type, stepId, `attempt ${attemptNo}${detail}`, nowIso()));
+    if (session.reason) await noteReentry("step_reentry_fallback", `: ${session.reason}`);
     this.clearWorkspaceRetry(`${run.id}/${stepId}`);
+    const prompt = `${started.prompt}\n\n${REMOTE_RESULT_RULE}`;
     try {
-      await agent.send(`${started.prompt}\n\n${REMOTE_RESULT_RULE}`);
+      if (session.agent) {
+        const again = `This is attempt ${attemptNo} of this step. The result you gave before is closed: end this turn with a new one.\n\n${prompt}`;
+        const refused = await this.sendRemote(agent.id, () => agent.send(again)).then(() => null, (error: unknown) => error ?? new Error("refused"));
+        if (refused === null) await noteReentry("step_reentry_resumed", `, agent ${agent.id}`);
+        // The connection was lost: the host may have the prompt, and could not create another agent either.
+        else if (lostConnection(refused) || refused instanceof HostUnreachableError || !this.remoteAttempt(run.id, stepId, agent.id)) throw refused;
+        else {
+          await noteReentry("step_reentry_fallback", `: the previous session rejected the prompt: ${hostText(errorText(refused), 200)}`);
+          const old = agent.id;
+          const fresh = await this.createRemoteStepAgent(run, step, host, attemptNo, config);
+          await this.replaceAttemptAgent(run.id, stepId, started.attempt, fresh.id, (current) => {
+            const last = engine.currentAttempt(current, stepId);
+            if (current.steps[stepId]!.status !== "running" || last?.agentId !== old) throw new UserError(`step "${stepId}" changed while its agent was starting`);
+            engine.setAttemptAgent(last, { agentId: fresh.id, target, at: nowIso(), why: chosen ? "model" : "chain" });
+            if (session.context) last.reentryContext = session.context;
+          });
+          agent = fresh;
+          await this.quietRemoteAgents(run.id, stepId, [{ agentId: old, host }]);
+          await agent.send(prompt);
+        }
+      } else await agent.send(prompt);
     } catch (error) {
       const why = hostFailure(host, "did not take the step's prompt", error);
       await this.failRemoteStep(run.id, stepId, agent.id, why);
@@ -6713,7 +6774,7 @@ export class Runtime {
     this.watchRemoteStep(run.id, stepId, agent.id);
     if (step.archiveAgents !== false) {
       if (previous && !previous.host) await this.archiveStepAgent(previous.agentId);
-      for (const earlier of this.earlierRemoteAgents(run, stepId, attemptNo)) await this.stopRemoteAgent(earlier.agentId, { host: earlier.host, runId: run.id }, true);
+      for (const earlier of this.earlierRemoteAgents(run, stepId, attemptNo)) if (earlier.agentId !== agent.id) await this.stopRemoteAgent(earlier.agentId, { host: earlier.host, runId: run.id }, true);
     }
     return { agentId: agent.id, attempt: started.attempt.n, target, ...(skipped.length > 0 ? { skipped } : {}) };
   }
