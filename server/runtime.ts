@@ -1047,6 +1047,11 @@ export class Runtime {
         }
       }
     });
+    // Nothing is asked of the agents of an ended run on other hosts once they stopped.
+    store.onChange((before, after) => {
+      if (after.version !== HOSTED_RUN_VERSION || isActive(after) || after.remoteStops) return;
+      if (isActive(before) || before.remoteStops || before.archivedAt !== after.archivedAt) this.forgetRemote(after);
+    });
     // Capacity freed (a run ends or is archived, a step ends): held and paused runs are looked at again at once, not at the next 15 s timer.
     store.onChange((before, after) => {
       const running = (run: Run) => Object.values(run.steps).filter((state) => state.status === "running").length;
@@ -2696,6 +2701,7 @@ export class Runtime {
         if (!isActive(current) || live?.status !== "pending" || live.escalated !== null || live.deciderAgentId) throw new UserError("the gate no longer waits for a decider");
         engine.startGateDecider(current, gate.id, agent.id, nowIso());
         live.remoteDecider = { host, since: nowIso(), owed };
+        current.version = HOSTED_RUN_VERSION;
       });
       await agent.send(owed.text).catch((error: unknown) => {
         throw new UserError(hostFailure(host, "did not take the question", error));
@@ -7095,6 +7101,21 @@ export class Runtime {
       }
       this.archivedRemote.add(agentId);
     });
+  }
+
+  /** Drops what is kept in memory of a run's agents on other hosts. The run itself still names them. */
+  private forgetRemote(run: Run): void {
+    const agents = new Set([
+      ...Object.values(run.steps).flatMap((state) => state.attempts.flatMap((attempt) => (attempt.host ? [attempt.agentId, ...attempt.agents.map((agent) => agent.agentId)] : []))),
+      ...run.gates.flatMap((gate) => (gate.remoteDecider && gate.deciderAgentId ? [gate.deciderAgentId] : [])),
+      ...[...this.remoteAgents].filter(([, known]) => known.runId === run.id).map(([id]) => id),
+    ]);
+    for (const id of agents) {
+      this.remoteAgents.delete(id);
+      this.archivedRemote.delete(id);
+      if (!this.remoteSends.get(id)?.open) this.remoteSends.delete(id);
+    }
+    this.remotePermissions.forget(run.id, agents);
   }
 
   /** The agents on other hosts that worked on earlier attempts of a step. */

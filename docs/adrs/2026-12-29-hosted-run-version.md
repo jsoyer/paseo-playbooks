@@ -15,7 +15,8 @@ Going back to an older version, for any reason, must not do that.
 - A run whose steps (or their deciders), gates or attempts name a host is saved with `version: 2`. All others keep `version: 1`
   and the exact fields they had.
 - Older plugins accept `version: 1` only. They log `skipping unreadable run file` and leave the file alone.
-- The store sets it when the run is created, before any attempt, and at every write after that. It is never taken back, since an old
+- The store looks for a host when the run is created, before any attempt, when it is loaded, and when it gets another definition. The write
+  that saves an attempt or a decider on a host sets it too. Other writes search nothing. It is never taken back, since an old
   attempt still names its host. A run saved without it loads as before and gets it at its next write.
 - The store keeps the ids of these runs. Looking for the host of an agent reads them only, so nothing is searched when no run has a host.
 

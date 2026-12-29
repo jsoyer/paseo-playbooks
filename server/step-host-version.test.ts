@@ -3,7 +3,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { RunStore } from "./store";
-import { block, RESULT, setup } from "../test/step-host-fixture";
+import { startAttempt } from "./engine";
+import { block, playbook, RESULT, setup } from "../test/step-host-fixture";
 
 const LOCAL = "title: P\nsteps:\n  - id: work\n    role: { name: implementer }\n  - id: after\n    needs: [work]\n    role: { name: implementer }\n";
 const onDisk = async (store: { dir: string }) => JSON.parse(await readFile(path.join(store.dir, "run_x.json"), "utf8")) as Record<string, unknown> & { steps: Record<string, { attempts: unknown[] }> };
@@ -74,5 +75,44 @@ describe("the version of a run with a step on another host", () => {
     expect(saved.version).toBe(1);
     expect(store.hostedRuns()).toEqual([]);
     expect(JSON.stringify(saved)).not.toMatch(/"(host|branch(Check)?|remoteStops|fingerprint|remote)":(?!null)/);
+  });
+});
+
+describe("a run that gets a host later", () => {
+  const HOSTED = "title: P\nsteps:\n  - id: work\n    role: { name: implementer, agent: { tier: gpu } }\n";
+  it("is marked in the write that brings its new definition, or its first agent or decider there", async () => {
+    const hosted = (await setup({ source: HOSTED })).store.get("run_x")!;
+    const made = await setup({ source: LOCAL });
+    await made.store.mutate("run_x", (run) => void (run.playbook = structuredClone(hosted.playbook)));
+    expect((await onDisk(made.store)).version).toBe(2);
+    expect(made.store.hostedRuns()).toHaveLength(1);
+
+    const attempt = await setup({ source: LOCAL });
+    await attempt.store.mutate("run_x", (run) => void startAttempt(run, "work", { agentId: "a", brief: "", now: new Date().toISOString(), readonlySnapshot: null, host: { serverId: "srv_gpu", cwd: "/r" } }));
+    expect((await onDisk(attempt.store)).version).toBe(2);
+  });
+});
+
+describe("what the plugin remembers of the agents of a run", () => {
+  it.each([["completed", "success"], ["canceled", null]])("is forgotten once the run is %s and its agents are archived", async (_name, outcome) => {
+    const source = playbook({ head: "permissions: { remote: { on_request: authorize } }" });
+    const { runtime, store, remote, settled } = await setup({ source });
+    await runtime.startStep("m", "run_x", "work", "");
+    remote.ask("remote-1", { id: "r1", name: "Bash", kind: "tool", input: { command: "make" } });
+    await vi.waitFor(() => expect(remote.answers).toHaveLength(1));
+    remote.spawn("kid", "remote-1").pending.push({ id: "r1", name: "Bash", kind: "tool", input: { command: "make kid" } });
+    await vi.waitFor(() => expect(remote.answers).toHaveLength(2));
+    if (outcome) {
+      remote.end("remote-1", block(RESULT));
+      await settled("reported");
+      await runtime.completeStep("m", "run_x", "work", { outcome });
+    } else await runtime.cancelRun("run_x", "stop", null);
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.archivedAt).toBe("now"));
+    await vi.waitFor(() => expect(store.get("run_x")!.remoteStops).toBeUndefined());
+    const of = runtime as unknown as Record<string, { size: number }> & { remotePermissions: Record<string, { size: number }> };
+    await vi.waitFor(() => expect({
+      agents: of.remoteAgents!.size, archived: of.archivedRemote!.size, sends: of.remoteSends!.size,
+      ...Object.fromEntries(["handled", "answered", "unconfirmed", "noted", "subagents", "raised"].map((name) => [name, of.remotePermissions[name]!.size])),
+    }).toEqual({ agents: 0, archived: 0, sends: 0, handled: 0, answered: 0, unconfirmed: 0, noted: 0, subagents: 0, raised: 0 }));
   });
 });

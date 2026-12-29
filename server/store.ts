@@ -96,6 +96,7 @@ export class RunStore {
         if (added.length) this.repaired.add(run.id);
         if (added.length > 0) console.warn(`[playbooks] ${run.id}: added the missing state of ${added.length} step(s): ${added.slice(0, 5).join(", ")}${added.length > 5 ? ", ..." : ""}`);
         this.markHosted(run);
+        if (run.version === HOSTED_RUN_VERSION) this.hosted.add(run.id);
         this.runs.set(run.id, run);
       } catch (error) {
         console.error(`[playbooks] skipping unreadable run file ${name}:`, (error as Error).message);
@@ -130,11 +131,9 @@ export class RunStore {
     return [...this.hosted].flatMap((id) => this.runs.get(id) ?? []);
   }
 
-  /** Gives a run with an agent on another host its version, which keeps an older plugin off its file. Never taken back: an old attempt still names its host. */
+  /** Gives a run that names another host its version, which keeps an older plugin off its file. Reads the whole definition: only when a run is created, loaded or gets another one. Never taken back: an old attempt still names its host. */
   private markHosted(run: Run): void {
-    if (run.version !== HOSTED_RUN_VERSION && !isHostedRun(run)) return;
-    run.version = HOSTED_RUN_VERSION;
-    this.hosted.add(run.id);
+    if (isHostedRun(run)) run.version = HOSTED_RUN_VERSION;
   }
 
   get(id: string): Run | undefined {
@@ -152,7 +151,10 @@ export class RunStore {
       const working = structuredClone(run);
       repairRun(working);
       bindReviewAuthority(working, this.reviewAuthority);
+      const { playbook } = working;
       const result = await fn(working);
+      // Another definition may bring a host. Whoever saves an attempt or a decider on one marks the run itself, so nothing is searched here.
+      if (working.playbook !== playbook) this.markHosted(working);
       if (working.id !== id) throw new Error("Cannot change run identity");
       RunSchema.shape.cancellationCleanup.parse(working.cancellationCleanup);
       if (run.cancellationCleanup && !isDeepStrictEqual(run.cancellationCleanup, working.cancellationCleanup)
@@ -192,6 +194,7 @@ export class RunStore {
   async create(run: Run): Promise<void> {
     if (this.runs.has(run.id)) throw new Error(`run "${run.id}" already exists`);
     validatePlanningOnly(run);
+    this.markHosted(run);
     RunSchema.shape.cancellationCleanup.parse(run.cancellationCleanup);
     bindReviewAuthority(run, this.reviewAuthority);
     recheckReviews(run, new Date().toISOString());
@@ -269,7 +272,7 @@ export class RunStore {
   private async write(run: Run, create = false): Promise<void> {
     if (this.closed && (hasReviewGuard(run) || run.cancellationCleanup)) throw new Error("Cannot persist guards on a closed store");
     if (this.closed && run.planningOnly) throw new Error("Cannot persist planning only on a closed store");
-    this.markHosted(run);
+    if (run.version === HOSTED_RUN_VERSION) this.hosted.add(run.id);
     if (this.closed) return;
     const file = path.join(this.dir, `${run.id}.json`);
     const done = this.snapshots.write(file, run, create);

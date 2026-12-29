@@ -135,6 +135,15 @@ export class RemotePermissions {
     for (const key of [...this.unconfirmed.keys()]) if (over(key)) this.unconfirmed.delete(key);
   }
 
+  /** The run ended: nothing is asked or answered any more for these agents and their subagents. */
+  forget(runId: string, roots: ReadonlySet<string>): void {
+    const agents = new Set([...roots, ...[...this.subagents].filter(([, root]) => roots.has(root)).map(([id]) => id)]);
+    for (const id of agents) this.subagents.delete(id);
+    const theirs = (key: string) => agents.has(key.slice(0, key.indexOf("/")));
+    for (const known of [this.handled, this.noted, this.answered, this.unconfirmed]) for (const key of [...known.keys()]) if (theirs(key)) known.delete(key);
+    for (const key of [...this.raised.keys()]) if (key.startsWith(`${runId}/`)) this.raised.delete(key);
+  }
+
   private key(agentId: string, request: RemoteRequest): string {
     return `${agentId}/${request.id}/${requestFingerprint(request)}`;
   }
