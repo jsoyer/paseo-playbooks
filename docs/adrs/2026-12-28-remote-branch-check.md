@@ -23,7 +23,8 @@ a step could succeed with its work left on the other machine.
     checkout has another `origin`). The step completes, and the reason is in the history (`remote_branch_unverified`).
 - Only the local checkout's own `origin` is contacted. The agent gives a name, never a URL. The name is checked with the
   repository's branch name rules and passed as a full ref, without a shell. Prompts are disabled and the read stops after
-  30 seconds. User information in a URL is removed from what is stored.
+  30 seconds, and the ssh it started ends with it. Of an address only the host, or a plain `host/owner/name`, is stored: a
+  password can stand in its user, path or query.
 - The attempt stores `branch` and `branchCheck: { result, detail?, commit?, at }`, both optional. `get_run` returns them
   for the step.
 
