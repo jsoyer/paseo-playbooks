@@ -27,7 +27,7 @@ export interface RemotePermissionsRuntime {
   store: RunStore;
   hosts: StepHosts;
   /** The running attempt of a step on another host, when this agent works on it; null once the step moved on. */
-  attempt(runId: string, stepId: string, agentId: string): (Attempt & { host: StepHost }) | null;
+  attempt(runId: string, stepId: string, agentId: string): HostedAttempt | null;
   /** Whether an id a host gives can stand for a new agent. */
   usableId(id: string): boolean;
   stopping(): boolean;
@@ -55,6 +55,22 @@ export function requestFingerprint({ kind, name, title, description, input, deta
   }
 }
 
+type HostedAttempt = Attempt & { host: StepHost };
+/** The attempt a request is raised in. */
+interface Place { runId: string; stepId: string; attempt: HostedAttempt }
+
+/**
+ * What is decided for a request holds for that request only: a host chooses the ids of its agents and requests, and another host may use
+ * the same ones. JSON, so no id can hold what separates it from the next.
+ */
+const agentKey = ({ runId, stepId, attempt }: Place, agentId: string) => JSON.stringify([runId, stepId, attempt.n, attempt.host.serverId, agentId]);
+const requestKey = (place: Place, agentId: string, requestId: string, fingerprint: string | undefined) => JSON.stringify([...(JSON.parse(agentKey(place, agentId)) as unknown[]), requestId, fingerprint ?? null]);
+/** Whether a key is this one, or begins with its parts. */
+const within = (parts: string) => {
+  const start = `${parts.slice(0, -1)},`;
+  return (key: string) => key === parts || key.startsWith(start);
+};
+
 /** What a gate shows of a request: all of it, or its start and end with a line that says how much is missing. A human must not allow what they cannot see. */
 export function requestView(details: string, where: string): { details: string; partial?: true } {
   if (details.length < REMOTE_REQUEST_MAX) return { details };
@@ -77,7 +93,7 @@ export function gateHost(run: Run, gate: Gate): StepHost | null {
  * this daemon gets no event for them. They are read on the host, follow `permissions.remote`, and are answered on the host.
  */
 export class RemotePermissions {
-  /** Requests taken care of (`agentId/requestId/fingerprint`), until the host does not list them any more. */
+  /** Requests taken care of (see `key`), until the host does not list them any more. */
   private readonly handled = new Set<string>();
   /** When the host confirmed an answer: a list read before that may still hold the request, one read after it holds another one. */
   private readonly answered = new Map<string, number>();
@@ -88,7 +104,7 @@ export class RemotePermissions {
   /** Requests whose gate is being answered: one decision at a time, and the sweep leaves them alone. */
   private readonly answering = new Set<string>();
   private readonly sweeping = new Set<string>();
-  /** Subagents that raised a request, with the step agent they work for. */
+  /** Subagents that raised a request (see `agentKey`), with the step agent they work for. */
   private readonly subagents = new Map<string, string>();
   /** Requests raised in an attempt (`runId/stepId/n`). */
   private readonly raised = new Map<string, { human: number; policy: number }>();
@@ -97,29 +113,37 @@ export class RemotePermissions {
 
   /** The step agent a request counts for: the agent itself, or the one its subagent works for. */
   private rootOf(run: Run, stepId: string, agentId: string): string {
-    const known = this.subagents.get(agentId);
     const attempt = run.steps[stepId]?.attempts.at(-1);
+    const known = attempt?.host && this.subagents.get(agentKey({ runId: run.id, stepId, attempt: attempt as HostedAttempt }, agentId));
     if (known || !attempt?.host || attempt.agents.some((agent) => agent.agentId === agentId)) return known ?? agentId;
     // After a restart only the gate tells: opened while this agent worked on the step, it is one of its subagents'.
     const since = attempt.agents.at(-1)?.at ?? attempt.startedAt;
     return run.gates.some((gate) => gate.stepId === stepId && gate.status === "pending" && gate.permission?.agentId === agentId && gate.requestedAt >= since) ? attempt.agentId : agentId;
   }
 
+  /** The last attempt of a step whose gate has a host (`gateHost`). */
+  private placeOf(runId: string, stepId: string): Place {
+    return { runId, stepId, attempt: this.runtime.store.get(runId)!.steps[stepId]!.attempts.at(-1) as HostedAttempt };
+  }
+
   /** The step's running attempt, when a request of this agent still waits for an answer in it. */
-  private waiting(runId: string, stepId: string, agentId: string): (Attempt & { host: StepHost }) | null {
+  private waiting(runId: string, stepId: string, agentId: string): HostedAttempt | null {
     const run = this.runtime.store.get(runId);
     return run && isActive(run) ? this.runtime.attempt(runId, stepId, this.rootOf(run, stepId, agentId)) : null;
   }
 
   /** The requests an agent waits on, as its host listed them at `readAt` or later. */
   async handle(runId: string, stepId: string, rootId: string, agentId: string, requests: RemoteRequest[], readAt: number): Promise<void> {
-    if (agentId !== rootId) this.subagents.set(agentId, rootId);
-    this.listed(agentId, requests);
+    const root = this.runtime.attempt(runId, stepId, rootId);
+    if (!root) return;
+    const place = { runId, stepId, attempt: root };
+    if (agentId !== rootId) this.subagents.set(agentKey(place, agentId), rootId);
+    this.listed(place, agentId, requests);
     // More at once than one attempt may raise: the last one read ends it.
     for (const request of requests.slice(0, HUMAN_REQUESTS_MAX + 1)) {
       const attempt = this.waiting(runId, stepId, agentId);
-      if (!attempt) return;
-      const key = this.key(agentId, request);
+      if (attempt?.n !== root.n) return;
+      const key = requestKey(place, agentId, request.id, requestFingerprint(request));
       if (this.handled.has(key) || readAt <= (this.answered.get(key) ?? 0)) continue;
       this.handled.add(key);
       if (request.kind === "tool") await this.handleTool(runId, stepId, attempt, rootId, agentId, request, key);
@@ -128,24 +152,19 @@ export class RemotePermissions {
   }
 
   /** The requests an agent has open now. One that is not among them is over, and so is what was decided for it: an id used again is a new request. */
-  listed(agentId: string, requests: readonly RemoteRequest[]): void {
-    const open = new Set(requests.map((request) => this.key(agentId, request)));
-    const over = (key: string) => key.startsWith(`${agentId}/`) && !open.has(key) && !this.answering.has(key);
+  listed(place: Place, agentId: string, requests: readonly RemoteRequest[]): void {
+    const open = new Set(requests.map((request) => requestKey(place, agentId, request.id, requestFingerprint(request))));
+    const theirs = within(agentKey(place, agentId));
+    const over = (key: string) => theirs(key) && !open.has(key) && !this.answering.has(key);
     for (const key of [...this.handled]) if (over(key)) this.handled.delete(key);
     for (const key of [...this.unconfirmed.keys()]) if (over(key)) this.unconfirmed.delete(key);
   }
 
-  /** The run ended: nothing is asked or answered any more for these agents and their subagents. */
-  forget(runId: string, roots: ReadonlySet<string>): void {
-    const agents = new Set([...roots, ...[...this.subagents].filter(([, root]) => roots.has(root)).map(([id]) => id)]);
-    for (const id of agents) this.subagents.delete(id);
-    const theirs = (key: string) => agents.has(key.slice(0, key.indexOf("/")));
-    for (const known of [this.handled, this.noted, this.answered, this.unconfirmed]) for (const key of [...known.keys()]) if (theirs(key)) known.delete(key);
+  /** The run ended: nothing is asked or answered any more for its agents and their subagents. */
+  forget(runId: string): void {
+    const theirs = within(JSON.stringify([runId]));
+    for (const known of [this.subagents, this.handled, this.noted, this.answered, this.unconfirmed]) for (const key of [...known.keys()]) if (theirs(key)) known.delete(key);
     for (const key of [...this.raised.keys()]) if (key.startsWith(`${runId}/`)) this.raised.delete(key);
-  }
-
-  private key(agentId: string, request: RemoteRequest): string {
-    return `${agentId}/${request.id}/${requestFingerprint(request)}`;
   }
 
   /** Counts a request of the attempt; true when there were too many, and the step was ended for it. */
@@ -165,7 +184,7 @@ export class RemotePermissions {
     return true;
   }
 
-  private async handleTool(runId: string, stepId: string, attempt: Attempt & { host: StepHost }, rootId: string, agentId: string, request: RemoteRequest, key: string): Promise<void> {
+  private async handleTool(runId: string, stepId: string, attempt: HostedAttempt, rootId: string, agentId: string, request: RemoteRequest, key: string): Promise<void> {
     const { store } = this.runtime;
     // On the plugin's own daemon, a subagent is an agent of this daemon that says who its parent is.
     const here = agentId !== rootId && await this.runtime.hosts.isOwnDaemon(attempt.host.serverId).catch(() => true);
@@ -181,7 +200,7 @@ export class RemotePermissions {
     if (await this.tooMany(runId, stepId, attempt, rootId, response ? "policy" : "human")) return;
     if (!response) {
       const opened = await store.mutate(runId, (run) => {
-        const gate = engine.openRemotePermissionGate(run, { stepId, agentId, requestId: request.id, fingerprint: requestFingerprint(request), ...text, summary, ...requestView(text.details, `on host "${attempt.host.serverId}"`) }, now());
+        const gate = engine.openRemotePermissionGate(run, { stepId, serverId: attempt.host.serverId, agentId, requestId: request.id, fingerprint: requestFingerprint(request), ...text, summary, ...requestView(text.details, `on host "${attempt.host.serverId}"`) }, now());
         if (gate) engine.noteEvent(run, "permission_escalated", stepId, `${summary} (${applied.text}) → gate ${gate.id}`, now());
         return gate;
       });
@@ -266,7 +285,7 @@ export class RemotePermissions {
   }
 
   /** A question, a plan or a mode change: a human's to answer, in the agent's conversation on its host. The manager is told once. */
-  private async noteQuestion(runId: string, stepId: string, attempt: Attempt & { host: StepHost }, rootId: string, agentId: string, request: RemoteRequest): Promise<void> {
+  private async noteQuestion(runId: string, stepId: string, attempt: HostedAttempt, rootId: string, agentId: string, request: RemoteRequest): Promise<void> {
     if (await this.tooMany(runId, stepId, attempt, rootId, "human")) return;
     const what = `agent ${agentId} on host "${attempt.host.serverId}" waits for a human (${hostText(request.name, 100)}, request ${hostText(request.id, 100)})`;
     const told = await this.runtime.store.mutate(runId, (run) => {
@@ -302,10 +321,13 @@ export class RemotePermissions {
     const readAt = Date.now();
     const project = (await api.agents.ref(rootId).refresh())?.project?.projectKey;
     if (!project) return;
+    const attempt = this.runtime.attempt(runId, stepId, rootId);
+    if (!attempt) return;
+    const known = (id: string) => this.subagents.get(agentKey({ runId, stepId, attempt }, id));
     for (const agent of subagentsOf(await listRemoteAgents(api, { projectKeys: [project] }), rootId, host.serverId)) {
       // An id that stands for another agent of a run is not this subagent's.
-      if (this.subagents.get(agent.id) !== rootId && !this.runtime.usableId(agent.id)) continue;
-      if ((agent.pendingPermissions?.length ?? 0) > 0 || this.subagents.has(agent.id)) await this.handle(runId, stepId, rootId, agent.id, (agent.pendingPermissions ?? []) as RemoteRequest[], readAt);
+      if (known(agent.id) !== rootId && !this.runtime.usableId(agent.id)) continue;
+      if ((agent.pendingPermissions?.length ?? 0) > 0 || known(agent.id) !== undefined) await this.handle(runId, stepId, rootId, agent.id, (agent.pendingPermissions ?? []) as RemoteRequest[], readAt);
     }
   }
 
@@ -333,6 +355,7 @@ export class RemotePermissions {
     if (alreadyDecided) return { alreadyDecided, gate };
     const permission = gate.permission!;
     const host = gateHost(store.get(runId)!, gate)!;
+    const place = this.placeOf(runId, gate.stepId);
     const managerChanged = () => managerId !== undefined && store.get(runId)?.managerAgentId !== managerId;
     let refusal: string | null = null;
     let closed: Gate | null = null;
@@ -342,11 +365,11 @@ export class RemotePermissions {
       refusal = null;
       closed = null;
       if (managerChanged()) refusal = "Manager changed during gate decision.";
-      else if (!this.waiting(runId, gate.stepId, permission.agentId)) refusal = `gate "${gate.id}": its step no longer waits for an answer`;
+      else if (this.waiting(runId, gate.stepId, permission.agentId)?.n !== place.attempt.n) refusal = `gate "${gate.id}": its step no longer waits for an answer`;
       else if (live?.status !== "pending") closed = live ?? gate;
       return refusal === null && closed === null;
     };
-    const key = `${permission.agentId}/${permission.requestId}/${permission.fingerprint ?? ""}`;
+    const key = requestKey(place, permission.agentId, permission.requestId, permission.fingerprint);
     if (this.answering.has(key)) throw new engine.EngineError(`gate "${gate.id}" is being answered right now`);
     this.answering.add(key);
     try {
@@ -381,7 +404,7 @@ export class RemotePermissions {
   /** The sweep's check of one gate. Silence is not an answer: only the host, or the end of the step, closes the gate. */
   async sweep(runId: string, gate: Gate): Promise<void> {
     const { agentId, requestId, fingerprint } = gate.permission!;
-    const key = `${agentId}/${requestId}/${fingerprint ?? ""}`;
+    const key = requestKey(this.placeOf(runId, gate.stepId), agentId, requestId, fingerprint);
     if (this.runtime.stopping() || this.answering.has(key) || this.sweeping.has(key)) return;
     this.sweeping.add(key);
     try {

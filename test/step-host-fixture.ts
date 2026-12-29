@@ -42,7 +42,7 @@ export interface PermissionAnswer { agentId: string; requestId: string; behavior
 interface FakeAgent { /** Why it takes no prompt. */ refuses?: string | Error; /** Fields its snapshot shows instead of its own. */ shown?: Record<string, unknown>; usage?: Record<string, number>; labels: Record<string, string>; pending: PermissionRequest[]; id: string; options?: Record<string, unknown>; status: string; archivedAt: string | null; entries: Item[]; sent: string[]; reloads: number; finish: Array<(status: Status) => void>; ended: Status[] }
 
 /** One daemon. A turn runs from `send` until the test ends it with `end`. */
-export function fakeDaemon(name: string) {
+export function fakeDaemon(name: string, ids = name) {
   const agents = new Map<string, FakeAgent>();
   /** `dropAnswers`: permission answers are sent and never arrive, as on a link that just died. `ignoreStops`: a host too slow to stop its agent yet. */
   const state = { /** What `providers.listUsage` gives; null: it cannot be read. */ usage: { providers: [] } as unknown, pageEntries: 0, pageSize: 200, down: null as string | null, openError: null as string | null, dropAnswers: false, ignoreStops: false, originUrl: null as string | null, onRefresh: null as (() => Promise<void>) | null, /** Before a conversation is read. */ onTimeline: null as (() => Promise<void>) | null };
@@ -128,7 +128,7 @@ export function fakeDaemon(name: string) {
   });
   const create = vi.fn(async (options: Record<string, unknown>) => {
     guard();
-    const agent = add(`${name}-${agents.size + 1}`, options);
+    const agent = add(`${ids}-${agents.size + 1}`, options);
     return { id: agent.id, send: ref(agent.id).send };
   });
   const api = {
@@ -255,7 +255,7 @@ function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
   return { api, cut: () => drop(connectionLost), restore };
 }
 
-export async function setup(options: { source?: string; /** `defaults/main.yaml`. */ defaults?: string; /** Scripts of `scripts/`, by name. */ scripts?: Record<string, string>; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; /** How long a host may stay out of reach. */ giveUpMs?: number; startPausesMs?: number[]; /** How long the creation of a remote agent may take. */ createMs?: number; /** How long a gate decider on another host may take. */ deciderMs?: number; /** The least time an attempt waits for tokens. */ waitMinMs?: number; reachable?: boolean; /** What the plugin's own daemon reports as provider usage. */ usage?: unknown; /** Why the plugin cannot list its hosts. */ hostsError?: string; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
+export async function setup(options: { source?: string; /** `defaults/main.yaml`. */ defaults?: string; /** Scripts of `scripts/`, by name. */ scripts?: Record<string, string>; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; /** How long a host may stay out of reach. */ giveUpMs?: number; startPausesMs?: number[]; /** How long the creation of a remote agent may take. */ createMs?: number; /** How long a gate decider on another host may take. */ deciderMs?: number; /** The least time an attempt waits for tokens. */ waitMinMs?: number; reachable?: boolean; /** Other hosts, each its own daemon, by server id. */ others?: string[]; /** What the plugin's own daemon reports as provider usage. */ usage?: unknown; /** Why the plugin cannot list its hosts. */ hostsError?: string; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "step-host-run-"));
   temps.push(dir);
   const git = async (cwd: string, ...args: string[]) => void (await promisify(execFile)("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd }));
@@ -285,6 +285,7 @@ export async function setup(options: { source?: string; /** `defaults/main.yaml`
   const addRun = async (id: string) => void (await store.create(newRun({ id, playbook: entry.playbook!, workspaceId: `ws-${id}`, workspaceDir: dir, projectId: "p", branch: null, managerAgentId: "m", inputs: {}, now: new Date().toISOString() })));
   const local = fakeDaemon("local");
   const remote = fakeDaemon("remote");
+  const others = Object.fromEntries((options.others ?? []).map((id) => [id, fakeDaemon("remote", id)]));
   local.add("m");
   if (options.usage !== undefined) local.state.usage = options.usage;
   const listHosts = vi.fn(async () => {
@@ -295,7 +296,7 @@ export async function setup(options: { source?: string; /** `defaults/main.yaml`
   const clients: Array<ReturnType<typeof clientOf>> = [];
   const client = vi.fn(async (serverId: string) => {
     if (options.reachable === false) throw new Error(`Host ${serverId} is offline`);
-    const opened = clientOf(remote);
+    const opened = clientOf(others[serverId] ?? remote);
     clients.push(opened);
     return opened.api;
   });
@@ -318,6 +319,6 @@ export async function setup(options: { source?: string; /** `defaults/main.yaml`
   };
   const step = () => store.get("run_x")!.steps.work!;
   const settled = (status: string) => vi.waitFor(() => expect(step().status).toBe(status));
-  return { store, addRun, origin, push, local, remote, client, clients, listHosts, open, reopen, runtime: await open(), step, settled };
+  return { store, addRun, origin, push, local, remote, others, client, clients, listHosts, open, reopen, runtime: await open(), step, settled };
 }
 export const history = (store: RunStore, type: string) => store.get("run_x")!.history.filter((event) => event.type === type).map((event) => event.detail);

@@ -1723,6 +1723,10 @@ export class Runtime {
 
   /** The request was answered (by a human in the daemon, a canceled turn…): a gate still holding it closes. */
   async onPermissionResolved(agentId: string, requestId: string | null, why = "the request was answered elsewhere"): Promise<void> {
+    // The gate of a request on another host is only closed by what that host says: this event may be of that host (this daemon under its id), or of an agent here with the same id.
+    for (const run of this.store.hostedRuns()) {
+      for (const gate of run.gates) if (gate.status === "pending" && gate.permission?.fingerprint !== undefined && gate.permission.agentId === agentId && gateHost(run, gate)) void this.remotePermissions.sweep(run.id, gate);
+    }
     for (const run of this.store.list()) {
       if (!run.gates.some((gate) => (gate.kind === "permission" || gate.kind === "manager_question") && gate.status === "pending" && gate.permission?.agentId === agentId && (requestId === null || gate.permission.requestId === requestId))) continue;
       await this.store.mutate(run.id, (current) => engine.dismissPermissionGates(current, agentId, requestId, why, nowIso()));
@@ -7250,7 +7254,7 @@ export class Runtime {
       this.withdrawnStops.delete(id);
       if (!this.remoteSends.get(id)?.open) this.remoteSends.delete(id);
     }
-    this.remotePermissions.forget(run.id, agents);
+    this.remotePermissions.forget(run.id);
   }
 
   /** The agents on other hosts that worked on earlier attempts of a step. */
@@ -7362,7 +7366,7 @@ export class Runtime {
         turn = await this.readRemoteTurn(host, agentId, () => {
           reached = Date.now();
           if (this.remoteAttempt(runId, stepId, agentId)) working();
-        });
+        }, (requests) => this.remotePermissions.listed({ runId, stepId, attempt }, agentId, requests));
         const live = this.remoteAttempt(runId, stepId, agentId);
         if (live?.owed && turn.kind === "ended" && turn.turnEnd !== "lost") {
           const refused = await this.settleOwed(runId, stepId, { ...live, owed: live.owed });
@@ -7508,12 +7512,12 @@ export class Runtime {
     }
   }
 
-  /** `working` is called when the host says that the agent works, before the wait for its end. */
-  private async readRemoteTurn(host: StepHost, agentId: string, working: () => void): Promise<RemoteTurn> {
+  /** `working` is called when the host says that the agent works, before the wait for its end; `listed` with the requests it has open. */
+  private async readRemoteTurn(host: StepHost, agentId: string, working: () => void, listed: (requests: RemoteRequest[]) => void = () => undefined): Promise<RemoteTurn> {
     const agent = (await this.hosts.api(host)).agents.ref(agentId);
     const snapshot = await agent.refresh();
     if (!snapshot || snapshot.agent.archivedAt) return { kind: "ended", turnEnd: "lost", text: null };
-    this.remotePermissions.listed(agentId, (snapshot.agent.pendingPermissions ?? []) as RemoteRequest[]);
+    listed((snapshot.agent.pendingPermissions ?? []) as RemoteRequest[]);
     if (snapshot.agent.status === "running" || snapshot.agent.status === "initializing") working();
     const { status } = await agent.waitForFinish(REMOTE_WAIT_MS);
     if (status === "timeout") return { kind: "running" };

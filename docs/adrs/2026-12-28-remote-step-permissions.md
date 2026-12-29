@@ -30,6 +30,10 @@ whether the host received it.
   the request (its name, title, description, input and detail). A request that no longer matches gets no answer: its gate closes
   and a new one shows what the agent asks for now. The same request raised again after its answer is a new one too. (For an
   agent of the plugin's own daemon, an id that comes back is still not shown, as before.)
+- What is decided holds for one request: a run, step, attempt, host, agent, request id and fingerprint. Hosts choose their ids, and two may
+  choose the same: an answer that one host never confirmed is not given to another, each request has its own gate, and an event of an
+  agent on this daemon does not close the gate of one elsewhere. The gate keeps the host (`permission.serverId`); one saved before that
+  counts as its step's.
 - One attempt may raise 50 requests that need a human, and 2000 that a policy answers, its subagents' included. After that the
   step fails and its agent is stopped: they would fill the run and wake people without end.
 - A gate of a remote agent is answered on the host first and decided in the run after. If the host does not confirm, the

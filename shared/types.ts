@@ -1179,7 +1179,7 @@ export const GateSchema = z.object({
   /** When it was escalated. */
   escalatedAt: z.string().nullable().default(null),
   /** A `permission` gate: the agent whose tool permission request it holds, and that request. Null on the other kinds. */
-  permission: z.object({ agentId: z.string(), requestId: z.string(), tool: z.string(), /** On another host: what the request asks for, since its host may use an id again. */ fingerprint: z.string().optional(),
+  permission: z.object({ agentId: z.string(), requestId: z.string(), tool: z.string(), /** On another host: what the request asks for, since its host may use an id again. */ fingerprint: z.string().optional(), /** On another host: that host, which chose the ids. */ serverId: z.string().optional(),
     /** The gate shows only the start and the end of the request: it can be refused, not allowed. */ partial: z.boolean().optional(),
     /** The agent runs here, although the step agent it works for runs on another host. */ here: z.boolean().optional() }).nullable().optional(),
   /**

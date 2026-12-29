@@ -2727,7 +2727,7 @@ export const PERMISSION_POLICY_BY = "plugin policy (permissions.on_request)";
  * the others, on the step the agent belongs to ("manager" for the manager). One gate per request: returns null when it is open already.
  */
 export function openPermissionGate(run: Run, input: { stepId: string; agentId: string; requestId: string; tool: string; summary: string; details: string }, now: string): Gate | null {
-  if (run.gates.some((gate) => gate.kind === "permission" && gate.permission?.agentId === input.agentId && gate.permission.requestId === input.requestId)) return null;
+  if (run.gates.some((gate) => gate.kind === "permission" && gate.permission?.fingerprint === undefined && gate.permission?.agentId === input.agentId && gate.permission.requestId === input.requestId)) return null;
   const count = run.gates.filter((gate) => gate.kind === "permission").length;
   const gate: Gate = {
     id: `permission-${input.stepId}-${count + 1}`,
@@ -2820,7 +2820,7 @@ function decideManagerQuestion(run: Run, gate: Gate, decision: GateDecision, fx:
 export function dismissPermissionGates(run: Run, agentId: string, requestId: string | null, why: string, now: string): Gate[] {
   const closed: Gate[] = [];
   for (const gate of run.gates) {
-    if ((gate.kind !== "permission" && gate.kind !== "manager_question") || gate.status !== "pending" || gate.permission?.agentId !== agentId || (requestId !== null && gate.permission.requestId !== requestId)) continue;
+    if ((gate.kind !== "permission" && gate.kind !== "manager_question") || gate.status !== "pending" || gate.permission?.fingerprint !== undefined || gate.permission?.agentId !== agentId || (requestId !== null && gate.permission.requestId !== requestId)) continue;
     gate.status = "dismissed";
     gate.comment = why;
     gate.decidedBy = PERMISSION_POLICY_BY;
@@ -2854,12 +2854,14 @@ function decidePermission(run: Run, gate: Gate, decision: GateDecision, fx: Effe
  * `openPermissionGate` for an agent on another host. `fingerprint` says what the request asks for: its host may use an id again, so
  * only an open gate for the same thing keeps another from opening.
  */
-export function openRemotePermissionGate(run: Run, input: Parameters<typeof openPermissionGate>[1] & { fingerprint: string; partial?: boolean }, now: string): Gate | null {
-  const same = (gate: Gate) => gate.kind === "permission" && gate.permission?.agentId === input.agentId && gate.permission.requestId === input.requestId;
+export function openRemotePermissionGate(run: Run, input: Parameters<typeof openPermissionGate>[1] & { serverId: string; fingerprint: string; partial?: boolean }, now: string): Gate | null {
+  // A gate saved before `serverId` was: its step tells which host it is of.
+  const same = (gate: Gate) => gate.kind === "permission" && gate.stepId === input.stepId && (gate.permission?.serverId ?? input.serverId) === input.serverId
+    && gate.permission?.agentId === input.agentId && gate.permission.requestId === input.requestId;
   if (run.gates.some((gate) => same(gate) && gate.status === "pending" && gate.permission!.fingerprint === input.fingerprint)) return null;
   // `openPermissionGate` opens one gate per id, for good: the fingerprint and the count make this one new.
   const gate = openPermissionGate(run, { ...input, requestId: `${input.requestId}/${input.fingerprint}/${run.gates.length}` }, now);
-  if (gate) gate.permission = { agentId: input.agentId, requestId: input.requestId, tool: input.tool, fingerprint: input.fingerprint, ...(input.partial ? { partial: true } : {}) };
+  if (gate) gate.permission = { agentId: input.agentId, requestId: input.requestId, tool: input.tool, serverId: input.serverId, fingerprint: input.fingerprint, ...(input.partial ? { partial: true } : {}) };
   return gate;
 }
 

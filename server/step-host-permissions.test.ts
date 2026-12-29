@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { openPermissionGate } from "./engine";
+import { dismissRemotePermissionGates, openPermissionGate } from "./engine";
 import { block, connectionLost, history, playbook, type PermissionRequest, RESULT, setup } from "../test/step-host-fixture";
 
 const bash = (id: string, command = "make test"): PermissionRequest => ({ id, name: "Bash", kind: "tool", input: { command } });
@@ -254,7 +254,10 @@ describe("what may change while a remote gate is being answered", () => {
   });
 
   it("does not answer a gate closed while the host is read, nor another gate of the same step", async () => {
-    const { remote, run, by } = await deciding(({ store, runtime }) => runtime.onPermissionResolved("remote-1", "r1").then(() => store.mutate("run_x", (current) => void openPermissionGate(current, { stepId: "work", agentId: "remote-1", requestId: "r2", tool: "Bash", summary: "another", details: "" }, now()))), { read: "before" });
+    const { remote, run, by } = await deciding(({ store }) => store.mutate("run_x", (current) => {
+      dismissRemotePermissionGates(current, new Set([current.gates[0]!.id]), "answered on its host", now());
+      openPermissionGate(current, { stepId: "work", agentId: "remote-1", requestId: "r2", tool: "Bash", summary: "another", details: "" }, now());
+    }), { read: "before" });
     expect((await by(undefined, "work")).alreadyDecided).toBe(true);
     expect(remote.answers).toEqual([]);
     expect(run().gates.map((gate) => gate.status)).toEqual(["dismissed", "pending"]);
