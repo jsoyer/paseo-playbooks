@@ -4,7 +4,7 @@ import { isActive } from "../shared/types";
 import * as engine from "./engine";
 import { REMOTE_REQUEST_MAX } from "../shared/gates";
 import { hostText } from "./host-text";
-import { appliedRemotePolicy, describePermission, oneTimeRule, permissionResponse, remoteDenyMessage, type PermissionRequestLike } from "./permissions";
+import { appliedRemotePolicy, appliedRule, describePermission, permissionResponse, strictestPolicy, remoteDenyMessage, type PermissionRequestLike } from "./permissions";
 import { listRemoteAgents, subagentsOf } from "./remote-agents";
 import type { StepHosts } from "./step-hosts";
 import type { RunStore } from "./store";
@@ -167,11 +167,13 @@ export class RemotePermissions {
 
   private async handleTool(runId: string, stepId: string, attempt: Attempt & { host: StepHost }, rootId: string, agentId: string, request: RemoteRequest, key: string): Promise<void> {
     const { store } = this.runtime;
-    const applied = appliedRemotePolicy(store.get(runId)!.playbook.permissions);
+    // On the plugin's own daemon, a subagent is an agent of this daemon that says who its parent is.
+    const here = agentId !== rootId && await this.runtime.hosts.isOwnDaemon(attempt.host.serverId).catch(() => true);
+    const applied = (here ? strictestPolicy : appliedRemotePolicy)(store.get(runId)!.playbook.permissions);
     // One line, cut: the name goes into the history and the panel's list. The gate's details show the request itself.
     const text = describePermission({ ...request, name: hostText(request.name, 100) }, `${agentId === rootId ? "" : "a subagent of the "}step agent of "${stepId}" ${agentId.slice(0, 8)}`);
     const summary = hostText(text.summary);
-    const rule = applied.policy === "escalate" ? oneTimeRule(request, applied.allow) : undefined;
+    const rule = appliedRule(request, applied);
     const again = this.unconfirmed.get(key);
     const response: Response | null = again ?? (rule !== undefined ? { behavior: "allow", selectedActionId: "allow_once" }
       : applied.policy === "authorize" ? { behavior: "allow" }
@@ -197,7 +199,7 @@ export class RemotePermissions {
         await store.mutate(runId, (run) => engine.noteEvent(run, "permission_answer_repeated", stepId, `${summary}: ${allow ? "allowed" : "denied"} again, since the first answer was not confirmed and the request was still open`, now()));
         return;
       }
-      const by = rule !== undefined ? `allowed once by permissions.remote.allow rule ${rule}` : `${allow ? "allowed" : "denied"} by ${applied.by}`;
+      const by = rule !== undefined ? `allowed once by ${applied.allowText} rule ${rule}` : `${allow ? "allowed" : "denied"} by ${applied.by}`;
       await store.mutate(runId, (run) => engine.noteEvent(run, allow ? "permission_authorized" : "permission_denied", stepId, `${summary}: ${by}${answered === "unconfirmed" ? UNCONFIRMED : ""}`, now()));
     } catch (error) {
       // Not sent: a later look tries again.

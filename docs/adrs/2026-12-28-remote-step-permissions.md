@@ -47,8 +47,11 @@ whether the host received it.
   host every 15 seconds, follows `paseo.parent-agent-id` up to 10 levels, and handles their requests in the same way: same
   policy (`permissions.remote`), gates on the same step, one answer each. Their gates close with the step agent's turn. No
   new field is stored: after a restart, a gate on a remote step that names another agent is a subagent's.
-- An agent on another host may start one on the plugin's own daemon. Its requests are raised and answered here, but by
-  `permissions.remote`, not by the local policy: the chain starts on another machine. Their gates are marked `permission.here`.
+- An agent on another host may start one on the plugin's own daemon. Its requests are raised and answered here, by the stricter of the
+  local policy and `permissions.remote` (`deny`, then `escalate`, then `authorize`). Only a label it carries says who its parent is, so
+  the label may cost it rights but never give it any. When both policies ask a human, an `allow` rule must be in both lists. The same holds
+  for a subagent when the step's `host` is the plugin's own daemon; the step agent itself follows `permissions.remote` alone. Their
+  gates are marked `permission.here`.
 - Questions, plans and mode changes stay with a human, as for a local agent. The manager is told once to have them
   answered on the host.
 

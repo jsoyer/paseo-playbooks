@@ -21,7 +21,7 @@ often has a second provider. The usage readings and the exhausted marks of a run
 - Marks are kept per host in `run.hostExhausted` (`{ serverId, target, at }`). `run.exhausted` stays the local daemon's, and neither is read
   for the other. The field is absent until a host runs out.
 - `on_exhausted: wait` works, also with one target. A reset date is the host's word, so no wait is longer than 7 days before
-  the targets are tried again. A waiting step cannot be nudged without a model: its agent has no tokens, and the restart would meet it at work.
+  the targets are tried again, and none is shorter than a minute, whatever the host or `exhausted_for` say. A waiting step cannot be nudged without a model: its agent has no tokens, and the restart would meet it at work.
 - If the next agent cannot be created, the step fails with both reasons in its report.
 - With `role.route.host`, the other targets of the tier apply only when the tier names that same host.
 

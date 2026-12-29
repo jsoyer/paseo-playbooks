@@ -25,7 +25,8 @@ playbook should decide it for that machine explicitly.
 - The blocks resolve like the outer one: `remote.on_request` is the playbook's, else the defaults'. `remote.allow` is taken
   whole from the playbook's `remote` block when it has one, else from the defaults': a playbook's own block replaces the
   inherited exceptions. A playbook `permissions` block without `remote` keeps the defaults' `remote`.
-- The policy is chosen by the host of the attempt that owns the request, so a subagent counts with its step agent. The
+- The policy is chosen by the host of the attempt that owns the request, so a subagent counts with its step agent. One that runs on the
+  plugin's own daemon gets the stricter of both policies (`2026-12-28-remote-step-permissions.md`). The
   history names the setting that was applied, and says when it was the default.
 - The default is worked out when a request comes, not when the playbook loads: a run saved before this setting gets it too.
 

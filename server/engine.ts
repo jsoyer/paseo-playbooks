@@ -12,8 +12,12 @@ import { parse as parseYaml, stringify as toYaml } from "yaml";
 import type { DismissedFinding, GateWaitCondition, PoolPass, AfterTask, AskChoice, Attempt, AttemptAgent, FanoutChild, FanoutState, Gate, GateDecider, Job, Playbook, RateHold, Run, RunDefinition, RunStep, RunWorktree, Step, StepHost, Transition, VarValue, When } from "../shared/types";
 import { HOSTED_RUN_VERSION, isActive, isUnavailableHold, isAgentlessAttempt, isFanoutAttempt, isManagerless, MAX_FANOUT_PAST, MAX_POOL_PASSES, isPaused, isPipeline, isStepDone, isStepLive, isTerminal, restartBlocker, runningAfterTasks } from "../shared/types";
 import { coerceValue, formatValue, type ListItem, lookup, parseDuration, parseList, renderTemplate, replaceRefs, resolveValue, singleRef, templateRefs } from "../shared/vars";
+import { hostText } from "./host-text";
 import { canSkipAutomaticRetro } from "../shared/cancellation";
 import { stepPromptBindings, type StepPromptMaterial } from "./step-prompt-delta";
+
+/** What is shown of one value that a step on another host may have given. */
+const HOST_VALUE_MAX = 4_000;
 
 export class EngineError extends Error {}
 
@@ -1139,7 +1143,9 @@ function completeRun(run: Run, now: string, fx: Effects): void {
   if (run.planningOnly) return holdPlan(run, run.planningOnly.review, "end of planning", now, fx.notes);
   run.outputs = outputsFrom(run, baseContext(run));
   finish(run, "completed", "", now, fx);
-  const shown = Object.entries(run.outputs).map(([name, value]) => `${name}=${value}`).join(", ");
+  // A step on another host may have given them: on one line there, for the manager's message.
+  const text = run.version === HOSTED_RUN_VERSION ? (value: VarValue) => hostText(String(value), HOST_VALUE_MAX) : String;
+  const shown = Object.entries(run.outputs).map(([name, value]) => `${name}=${text(value)}`).join(", ");
   if (shown) fx.notes.push(`Outputs: ${shown}.`);
   startAutoTasks(run, now, fx);
 }
@@ -1683,7 +1689,7 @@ function askChoiceOutputs(run: Run, step: Step, choice: AskChoice, comment: stri
  * The labels of a gate step's choices that contain a template, rendered like the gate text. A label whose
  * references are unset or empty, or that renders to nothing, keeps its declared text (the buttons never go blank).
  */
-function renderChoiceLabels(step: Step, context: Record<string, unknown>): Record<string, string> | undefined {
+function renderChoiceLabels(step: Step, context: Record<string, unknown>, hosted: boolean): Record<string, string> | undefined {
   const labels: Array<[string, string]> = [];
   for (const choice of step.choices) {
     const refs = templateRefs(choice.label);
@@ -1692,7 +1698,8 @@ function renderChoiceLabels(step: Step, context: Record<string, unknown>): Recor
       const value = lookup(context, ref);
       return value === undefined || value === null || value === "";
     })) continue;
-    const rendered = renderTemplate(choice.label, context).trim();
+    const label = renderTemplate(choice.label, context);
+    const rendered = hosted ? hostText(label, HOST_VALUE_MAX) : label.trim();
     if (rendered) labels.push([choice.id, rendered]);
   }
   return labels.length > 0 ? Object.fromEntries(labels) : undefined;
@@ -1708,7 +1715,7 @@ export function requestGate(run: Run, stepId: string, summary: string, now: stri
   // The question may read the run's inputs and the outputs of earlier steps ({{ steps.<id>.outputs.<name> }}).
   const context = templateContext(run);
   const question = step.gate ? renderTemplate(step.gate, context) : step.gate;
-  const choiceLabels = renderChoiceLabels(step, context);
+  const choiceLabels = renderChoiceLabels(step, context, run.version === HOSTED_RUN_VERSION);
   const gate: Gate = {
     id: `${stepId}-${state.attempts.length + run.gates.filter((g) => g.stepId === stepId).length + 1}`,
     kind: "gate",

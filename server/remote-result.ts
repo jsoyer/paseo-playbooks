@@ -96,7 +96,8 @@ export function parseRemoteResult(message: string | null): RemoteResult {
     return { ok: false, error: "the `outputs` are nested too deeply" };
   }
   if (size > OUTPUTS_MAX) return { ok: false, error: `the \`outputs\` take ${size} characters, more than ${OUTPUTS_MAX}: push large results on your branch and give their path` };
-  const summary = parsed.data.summary?.trim().slice(0, SUMMARY_MAX) || rest.trim().slice(0, TEXT_SUMMARY_MAX) || outcome.slice(0, TEXT_SUMMARY_MAX);
+  // On one line: it goes into messages to the manager, gates, and the reason a run gives for its end.
+  const summary = hostText(parsed.data.summary ?? "", SUMMARY_MAX) || hostText(rest, TEXT_SUMMARY_MAX) || hostText(outcome, TEXT_SUMMARY_MAX);
   return { ok: true, report: { outcome, summary, outputs }, branch: parsed.data.branch };
 }
 

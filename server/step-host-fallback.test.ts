@@ -110,6 +110,31 @@ describe("fallback of a step on another host", () => {
     expect(remote.create).toHaveBeenCalledTimes(1);
   });
 
+  describe("R6: a host that says the tokens are back", () => {
+    const waiting = async (resetsInMs: number | null, exhaustedFor: string) => {
+      const ctx = await setup({ waitMinMs: 60_000, defaults: defaults(["claude/one"], `providers: { on_exhausted: wait, exhausted_for: ${exhaustedFor} }\n`) });
+      if (resetsInMs !== null) ctx.remote.state.usage = { providers: [{ providerId: "claude", status: "available", windows: [{ id: "weekly", usedPct: 100, resetsAt: new Date(Date.now() + resetsInMs).toISOString() }] }] };
+      await ctx.runtime.startStep("m", "run_x", "work", "");
+      const began = Date.now();
+      ctx.remote.end("remote-1", LIMIT);
+      await vi.waitFor(() => expect(ctx.step().attempts[0]!.waiting).toBeTruthy());
+      return { ...ctx, ms: Date.parse(ctx.step().attempts[0]!.waiting!.until) - began };
+    };
+
+    it.each([["in a moment", 1_500, "1h"], ["never, with a short exhausted_for", null, "1s"], ["long ago, with a short exhausted_for", -3_600_000, "1s"]])("is not asked again within a minute (%s)", async (_name, resetsInMs, exhaustedFor) => {
+      const { ms, remote } = await waiting(resetsInMs, exhaustedFor);
+      expect(ms).toBeGreaterThanOrEqual(60_000);
+      expect(ms).toBeLessThan(70_000);
+      await new Promise((resolve) => setTimeout(resolve, 1_700));
+      expect(remote.create).toHaveBeenCalledTimes(1);
+    });
+
+    // A reset in the past was never a loop by itself: such a window blocks nothing, and the mark of the target holds for exhausted_for.
+    it("is not believed when that is in the past", async () => {
+      expect((await waiting(-3_600_000, "1h")).ms).toBeGreaterThanOrEqual(3_600_000);
+    });
+  });
+
   it("fails the step, naming the host, when the host is gone at the moment of the failover", async () => {
     const { runtime, local, remote, step, settled } = await setup({ defaults: defaults(TWO) });
     await runtime.startStep("m", "run_x", "work", "");

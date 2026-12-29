@@ -88,8 +88,8 @@ import { finalAssistantText, finalMessageCut, parseRemoteResult, type RemoteResu
 import { branchNameProblem } from "./branch-name";
 import { findPrompt, owedPrompt, type OwedPrompt } from "./remote-prompts";
 import { HostUnreachableError, lostConnection, neverSent, refusedByHost, StepHosts, withinDeadline } from "./step-hosts";
-import { hostText } from "./host-text";
-import { appliedRemotePolicy, oneTimeRule, DENY_MESSAGE, describePermission, describeQuestion, policyText, remoteDenyMessage, type PermissionRequestLike } from "./permissions";
+import { hostJson, hostText } from "./host-text";
+import { appliedRule, oneTimeRule, DENY_MESSAGE, describePermission, describeQuestion, policyText, remoteDenyMessage, strictestPolicy, type PermissionRequestLike } from "./permissions";
 import { labelled, listRemoteAgents } from "./remote-agents";
 import { RemoteDeciders } from "./remote-deciders";
 import { gateHost, RemotePermissions, requestView, type RemoteRequest } from "./remote-permissions";
@@ -161,6 +161,8 @@ const REMOTE_USAGE_MS = 15_000;
 
 /** The longest wait for tokens on another host before its targets are tried again: the longest usual window, and less than a timer can hold. */
 const REMOTE_WAIT_MAX_MS = 7 * 86_400_000;
+/** The least time between two looks whether a host has tokens again, whatever it says and `exhausted_for` is. */
+const REMOTE_WAIT_MIN_MS = 60_000;
 
 /** One target of a step, resolved. */
 type StepTarget = { target: AgentTarget; provider: string; model: string | undefined; explicitMode: boolean };
@@ -765,8 +767,8 @@ function hasProviderSafetyStop(entries: ReadonlyArray<{ item?: Record<string, un
 }
 
 /** The manager's line for a step agent's report. */
-function reportedLine(stepId: string, n: number, report: { outcome: string; summary: string; outputs: Record<string, unknown> }): string {
-  return `step "${stepId}" attempt ${n} reported ${report.outcome}: ${report.summary}${Object.keys(report.outputs).length ? ` Outputs: ${JSON.stringify(report.outputs)}.` : ""}`;
+function reportedLine(stepId: string, n: number, report: { outcome: string; summary: string; outputs: Record<string, unknown> }, hosted = false): string {
+  return `step "${stepId}" attempt ${n} reported ${report.outcome}: ${report.summary}${Object.keys(report.outputs).length ? ` Outputs: ${hosted ? hostJson(report.outputs) : JSON.stringify(report.outputs)}.` : ""}`;
 }
 
 /** Remind a step agent after this long without activity, unless its step sets `silence`. */
@@ -962,7 +964,7 @@ export class Runtime {
 
   constructor(
     private readonly store: RunStore,
-    private readonly options: { dataDir?: string; /** Tests: how long a gate decider on another host may take. */ remoteDeciderMs?: number; /** Tests: between two reads of a remote step agent that failed (default 5 s). */ remoteRetryMs?: number; /** Tests: how long a host may stay out of reach while its agent works (default 5 min). */ remoteGiveUpMs?: number; /** Tests: the pauses before a step is started again whose host did not take it. */ remoteStartPausesMs?: readonly number[]; /** Tests: how long a host may take to create an agent (default 2 min). */ remoteCreateMs?: number; /** Tests: how long an earlier agent has to stop before another one starts (default 15 s), and the pauses between two tries of a stop. */ remoteStopMs?: number; remoteStopPausesMs?: readonly number[]; /** Tests: between two looks at the subagents of a remote step agent (default 15 s). */ remoteScanMs?: number; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; stepReadinessMs?: number; workspaceRetryDelaysMs?: readonly number[] } = {},
+    private readonly options: { dataDir?: string; /** Tests: how long a gate decider on another host may take. */ remoteDeciderMs?: number; /** Tests: between two reads of a remote step agent that failed (default 5 s). */ remoteRetryMs?: number; /** Tests: how long a host may stay out of reach while its agent works (default 5 min). */ remoteGiveUpMs?: number; /** Tests: the pauses before a step is started again whose host did not take it. */ remoteStartPausesMs?: readonly number[]; /** Tests: how long a host may take to create an agent (default 2 min). */ remoteCreateMs?: number; /** Tests: how long an earlier agent has to stop before another one starts (default 15 s), and the pauses between two tries of a stop. */ remoteStopMs?: number; remoteStopPausesMs?: readonly number[]; /** Tests: the least time an attempt on another host waits for tokens (default 60 s). */ remoteWaitMinMs?: number; /** Tests: between two looks at the subagents of a remote step agent (default 15 s). */ remoteScanMs?: number; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; stepReadinessMs?: number; workspaceRetryDelaysMs?: readonly number[] } = {},
     private readonly discovery?: StepDiscovery,
   ) {
     const dir = options.dataDir ?? path.dirname(store.dir);
@@ -1567,11 +1569,11 @@ export class Runtime {
   private readonly permissionsHandled = new Set<string>();
 
   /** The run an agent belongs to and where to put its request: its step, or "manager". Subagents count through their parents. */
-  private async permissionOwner(agent: { id: string; parentAgentId: string | null }): Promise<{ run: Run; stepId: string; who: string } | null> {
+  private async permissionOwner(agent: { id: string; parentAgentId: string | null }): Promise<{ run: Run; stepId: string; who: string; /** The agent of the run: the one that asks, or the parent it was found by. */ agentId: string } | null> {
     let current: { id: string; parentAgentId: string | null } | null = agent;
     for (let depth = 0; current && depth < 10; depth++) {
       const own = this.ownedPlace(current.id);
-      if (own) return { ...own, who: depth === 0 ? own.who : `a subagent of the ${own.who}` };
+      if (own) return { ...own, agentId: current.id, who: depth === 0 ? own.who : `a subagent of the ${own.who}` };
       if (!current.parentAgentId) return null;
       const parent: string = current.parentAgentId;
       const snapshot = (await this.api().agents.ref(parent).refresh().catch(() => null))?.agent as { parentAgentId?: string | null } | undefined;
@@ -1642,7 +1644,7 @@ export class Runtime {
    * `onPermissionRequested` when the request counts for an agent on another host: false when it does not. This daemon saw the request, so
    * either that host is this daemon under its id, or the agent is one that an agent there started here.
    */
-  private async onHostedPermission(owner: { run: Run; stepId: string; who: string }, agent: { id: string; parentAgentId: string | null }, request: RemoteRequest): Promise<boolean> {
+  private async onHostedPermission(owner: { run: Run; stepId: string; who: string; agentId?: string }, agent: { id: string; parentAgentId: string | null }, request: RemoteRequest): Promise<boolean> {
     const { run, stepId } = owner;
     const decider = run.gates.find((gate) => gate.remoteDecider && (gate.deciderAgentId === agent.id || gate.deciderAgentId === agent.parentAgentId));
     const attempt = owner.who.includes("step agent of ") ? run.steps[stepId]?.attempts.at(-1) : undefined;
@@ -1656,16 +1658,16 @@ export class Runtime {
     return true;
   }
 
-  /** The request of an agent of this daemon that an agent on another host started: answered here, by `permissions.remote`, since the chain starts on that machine. */
+  /** The request of an agent of this daemon that an agent on another host started: answered here, by the stricter of the local policy and `permissions.remote`. */
   private async answerHere({ run, stepId, who }: { run: Run; stepId: string; who: string }, agentId: string, request: RemoteRequest): Promise<void> {
     const key = `${agentId}/${request.id}`;
     if (this.permissionsHandled.has(key)) return;
     this.permissionsHandled.add(key);
-    const applied = appliedRemotePolicy(run.playbook.permissions);
+    const applied = strictestPolicy(run.playbook.permissions);
     const text = describePermission({ ...request, name: hostText(request.name, 100) }, `${who} ${agentId.slice(0, 8)}`);
     const summary = hostText(text.summary);
     try {
-      const rule = applied.policy === "escalate" ? oneTimeRule(request, applied.allow) : undefined;
+      const rule = appliedRule(request, applied);
       if (applied.policy === "escalate" && rule === undefined) {
         const opened = await this.store.mutate(run.id, (current) => {
           const { details, partial } = requestView(text.details, "");
@@ -1680,7 +1682,7 @@ export class Runtime {
       const allow = applied.policy !== "deny";
       await this.api().agents.ref(agentId).respondToPermission({ requestId: request.id, response: rule !== undefined ? { behavior: "allow", selectedActionId: "allow_once" } : allow ? { behavior: "allow" } : { behavior: "deny", message: remoteDenyMessage(applied.text) } });
       await this.store.mutate(run.id, (current) => engine.noteEvent(current, allow ? "permission_authorized" : "permission_denied", stepId,
-        `${summary}: ${rule !== undefined ? `allowed once by permissions.remote.allow rule ${rule}` : `${allow ? "allowed" : "denied"} by ${applied.by}`}`, nowIso()));
+        `${summary}: ${rule !== undefined ? `allowed once by ${applied.allowText} rule ${rule}` : `${allow ? "allowed" : "denied"} by ${applied.by}`}`, nowIso()));
     } catch (error) {
       // Not answered: a later sweep tries again.
       this.permissionsHandled.delete(key);
@@ -9382,7 +9384,7 @@ export class Runtime {
     const after = this.store.get(runId)!;
     if (engine.stepDef(after, stepId).notify || this.managerNeeded(after)) {
       await this.enqueue(runId, [
-        reportedLine(stepId, attempt.n, report),
+        reportedLine(stepId, attempt.n, report, attempt.host !== undefined),
         `The plugin applied it (role.completion.auto): do not call complete_step for "${stepId}".`,
         ...effects.notes,
       ]);
@@ -9414,10 +9416,10 @@ export class Runtime {
     const safetyStop = safetyDiagnostic || (providerTurn && page !== null && hasProviderSafetyStop(page.entries as never));
     if (!found.attempt.report && !safetyStop) {
       lastMessage = page ? lastAssistantText(page.entries as never) : null;
-      if (found.attempt.host && lastMessage) lastMessage = lastMessage.slice(0, REMOTE_MESSAGE_MAX);
       // A failed turn whose error says so, or a turn that ended on the provider's own notice ("You've hit your weekly limit").
       const reason = turnEnd === "failed" && page ? failureText(page.entries as never) : turnEnd === "completed" ? lastMessage : null;
       outOfTokens = turnEnd === "failed" ? isQuotaError(reason) : isQuotaMessage(reason);
+      if (found.attempt.host && lastMessage) lastMessage = hostText(lastMessage, REMOTE_MESSAGE_MAX);
       if (outOfTokens && !isPaused(run)) {
         if (found.attempt.host) {
           if (await this.failOverRemoteStep(runId, found.stepId, agentId, reason ?? "", { canWait, resuming: false })) return;
@@ -9446,7 +9448,7 @@ export class Runtime {
     const line = !report && outOfTokens
       ? `${head} ended (${turnEnd}) without reporting: its provider ${ended.attempt.target || "(unknown)"} is out of tokens${ended.attempt.host ? ` on host "${ended.attempt.host.serverId}"` : ""} and no fallback of its role is available.${lastMessage ? ` Last message: ${lastMessage.slice(0, 500)}` : ""} Move it to another model: nudge_step with model (a provider/model from list_providers and list_models; the same attempt, no retry used), or wait for the reset and nudge_step it without model. To avoid this, ${ended.attempt.host ? "give its tier several targets with the same host" : "set providers.fallback"} in defaults/main.yaml.`
       : report
-      ? `${reportedLine(ended.stepId, ended.attempt.n, report)}${turnEnd === "timeout" ? " If its work is in fact done, nudge_step it to report: its report replaces the timeout failure. Or call complete_step with the outputs from its conversation." : ""}`
+      ? `${reportedLine(ended.stepId, ended.attempt.n, report, ended.attempt.host !== undefined)}${turnEnd === "timeout" ? " If its work is in fact done, nudge_step it to report: its report replaces the timeout failure. Or call complete_step with the outputs from its conversation." : ""}`
       : ended.attempt.reminded
         ? `${head} ended (${turnEnd}) without reporting, even after the plugin asked it to.${lastMessage ? ` Last message: ${lastMessage.slice(0, 1500)}` : ""} If it is still waiting on something, nudge_step it later. If it could not report (e.g. report_step_result "not found"), check the outputs it gave in its conversation and call complete_step with them.`
         : `${head} ended (${turnEnd}) without reporting.${lastMessage ? ` Last message: ${lastMessage.slice(0, 1500)}` : ""} Use nudge_step to ask it to report, or complete_step.`;
@@ -9591,7 +9593,8 @@ export class Runtime {
           .map((target) => (blocks.get(targetName(target))?.resetsAt ? Date.parse(blocks.get(targetName(target))!.resetsAt!) : engine.exhaustedUntil(engine.hostMarks(probe, host.serverId), [targetName(target)])))
           .filter((time): time is number => time !== null && Number.isFinite(time));
         // A reset date is the host's word: one that is far away is looked at again before.
-        const resetAt = backs.length > 0 ? Math.min(...backs, Date.now() + REMOTE_WAIT_MAX_MS) : null;
+        const back = backs.length > 0 ? Math.min(...backs, Date.now() + REMOTE_WAIT_MAX_MS) : Date.now() + run.playbook.exhaustedForMs;
+        const resetAt = Math.max(back, Date.now() + (this.options.remoteWaitMinMs ?? REMOTE_WAIT_MIN_MS));
         const waiting = await this.store.mutate(runId, (current) => {
           if (!resuming) engine.markHostTarget(current, host.serverId, exhausted, nowIso());
           return engine.startWaiting(current, stepId, { target: `${exhausted} on host "${host.serverId}"`, reason: why, now: nowIso(), resetAt });

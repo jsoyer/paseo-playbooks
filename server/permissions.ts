@@ -53,6 +53,10 @@ export interface AppliedPolicy {
   text: string;
   /** Who answered, as the history says it. */
   by: string;
+  /** The setting that holds `allow`. */
+  allowText: string;
+  /** Exceptions that must allow the request too: those of another policy that also asks a human. */
+  also?: PermissionRule[];
 }
 
 /**
@@ -64,7 +68,27 @@ export function appliedRemotePolicy(permissions: PlaybookPermissions | undefined
   const written = permissions?.remote?.onRequest;
   const policy = written ?? ((permissions?.onRequest ?? DEFAULT_PERMISSION_POLICY) === "deny" ? "deny" : "escalate");
   const text = `permissions.remote.on_request: ${policy}${written ? "" : ", the default"}`;
-  return { policy, allow: permissions?.remote?.allow, text, by: `plugin policy (${text})` };
+  return { policy, allow: permissions?.remote?.allow, text, by: `plugin policy (${text})`, allowText: "permissions.remote.allow" };
+}
+
+const STRICTNESS: Record<PermissionPolicy, number> = { authorize: 0, escalate: 1, deny: 2 };
+
+/**
+ * The policy for an agent of the plugin's own daemon that names an agent on another host as its parent: the stricter of the local and the
+ * remote one. Its parent is only a label it carries, so that label must not get it more than an agent here has.
+ */
+export function strictestPolicy(permissions: PlaybookPermissions | undefined): AppliedPolicy {
+  const remote = appliedRemotePolicy(permissions);
+  const policy = permissions?.onRequest ?? DEFAULT_PERMISSION_POLICY;
+  if (STRICTNESS[policy] < STRICTNESS[remote.policy]) return remote;
+  if (policy === remote.policy) return policy === "escalate" ? { ...remote, also: permissions?.allow ?? [] } : remote;
+  return { policy, allow: permissions?.allow, text: policyText(policy), by: `plugin policy (${policyText(policy)})`, allowText: "permissions.allow" };
+}
+
+/** The exception (its place in `allow`, from 1) that lets a request through without a human. */
+export function appliedRule(request: PermissionRequestLike, applied: AppliedPolicy): number | undefined {
+  if (applied.policy !== "escalate" || (applied.also && oneTimeRule(request, applied.also) === undefined)) return undefined;
+  return oneTimeRule(request, applied.allow);
 }
 
 /** What an agent on another host reads when the policy denied its request. */

@@ -22,7 +22,7 @@ describe("finalAssistantText", () => {
 describe("parseRemoteResult", () => {
   it("reads the last json block, with fences and other blocks inside and before it", () => {
     const text = `Example:\n${block({ outcome: "failure" })}\n\`\`\`sh\nls\n\`\`\`\nDone.\n${block({ outcome: "success", summary: "see ```json\n{}\n``` above", outputs: { pr: "1", n: 2 } })}\n`;
-    expect(parseRemoteResult(text)).toEqual({ ok: true, report: { outcome: "success", summary: "see ```json\n{}\n``` above", outputs: { pr: "1", n: 2 } }, branch: undefined });
+    expect(parseRemoteResult(text)).toEqual({ ok: true, report: { outcome: "success", summary: "see ```json {} ``` above", outputs: { pr: "1", n: 2 } }, branch: undefined });
   });
 
   it("falls back on the message for a missing summary, and on no outputs", () => {

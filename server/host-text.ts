@@ -1,3 +1,11 @@
+// eslint-disable-next-line no-control-regex
+const UNSEEN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/** Outputs another host gives, as JSON on one line: the breaks and marks that JSON leaves as they are, escaped too. */
+export function hostJson(value: unknown): string {
+  return JSON.stringify(value).replace(UNSEEN, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 /**
  * Text another host gives (an error, a name, an id) on one line and cut, before it goes into the run's history, a prompt or a message
  * to the manager: it must not fill them, nor start a line that reads like one of the plugin's own.
