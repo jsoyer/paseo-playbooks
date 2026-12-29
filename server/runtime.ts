@@ -5772,6 +5772,10 @@ export class Runtime {
     try {
       // An isolated run's scripts run in its worktree; one the worktree's commit lacks (uncommitted in the workspace) runs from the workspace.
       // After refresh_scripts, the run's own copy of origin/<branch>'s scripts comes first.
+      if (run.version === HOSTED_RUN_VERSION && run.scripts && !existsSync(run.scripts.dir)) {
+        // An older plugin that skipped this run dropped them. Another version of the script is not what was asked for.
+        return done({ code: null, signal: null }, `the refreshed scripts of this run are gone (${run.scripts.dir}): run refresh_scripts again, then retry the step`);
+      }
       const refreshed = run.scripts ? path.join(run.scripts.dir, step.script!) : null;
       const inWorktree = run.worktree ? path.join(run.worktree.path, step.script!) : null;
       // `where: workspace`: only the run's worktree or workspace (the daemon's copies may be inaccessible).

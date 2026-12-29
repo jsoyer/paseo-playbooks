@@ -255,7 +255,7 @@ function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
   return { api, cut: () => drop(connectionLost), restore };
 }
 
-export async function setup(options: { source?: string; /** `defaults/main.yaml`. */ defaults?: string; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; /** How long a host may stay out of reach. */ giveUpMs?: number; startPausesMs?: number[]; /** How long the creation of a remote agent may take. */ createMs?: number; /** How long a gate decider on another host may take. */ deciderMs?: number; reachable?: boolean; /** What the plugin's own daemon reports as provider usage. */ usage?: unknown; /** Why the plugin cannot list its hosts. */ hostsError?: string; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
+export async function setup(options: { source?: string; /** `defaults/main.yaml`. */ defaults?: string; /** Scripts of `scripts/`, by name. */ scripts?: Record<string, string>; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; /** How long a host may stay out of reach. */ giveUpMs?: number; startPausesMs?: number[]; /** How long the creation of a remote agent may take. */ createMs?: number; /** How long a gate decider on another host may take. */ deciderMs?: number; reachable?: boolean; /** What the plugin's own daemon reports as provider usage. */ usage?: unknown; /** Why the plugin cannot list its hosts. */ hostsError?: string; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "step-host-run-"));
   temps.push(dir);
   const git = async (cwd: string, ...args: string[]) => void (await promisify(execFile)("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd }));
@@ -272,6 +272,8 @@ export async function setup(options: { source?: string; /** `defaults/main.yaml`
   await mkdir(path.join(root, "defaults"), { recursive: true });
   await cp(path.join(EXAMPLES, ".paseo/plugins/playbooks/roles"), path.join(root, "roles"), { recursive: true });
   await writeFile(path.join(root, "defaults/main.yaml"), options.defaults ?? DEFAULTS);
+  if (options.scripts) await mkdir(path.join(root, "scripts"));
+  for (const [name, text] of Object.entries(options.scripts ?? {})) await writeFile(path.join(root, "scripts", name), text, { mode: 0o755 });
   await writeFile(path.join(root, "release.yaml"), options.source ?? playbook());
   const entry = (await loadPlaybooks(dir)).entries.find((candidate) => candidate.id === "release")!;
   expect(entry.errors).toEqual([]);

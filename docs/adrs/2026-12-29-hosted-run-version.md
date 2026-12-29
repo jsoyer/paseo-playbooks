@@ -12,7 +12,7 @@ Going back to an older version, for any reason, must not do that.
 
 ## Decision
 
-- A run that names a host anywhere (a step, a role, a gate, an attempt) is saved with `version: 2`. All others keep `version: 1`
+- A run whose steps (or their deciders), gates or attempts name a host is saved with `version: 2`. All others keep `version: 1`
   and the exact fields they had.
 - Older plugins accept `version: 1` only. They log `skipping unreadable run file` and leave the file alone.
 - The store sets it when the run is created, before any attempt, and at every write after that. It is never taken back, since an old
@@ -30,5 +30,8 @@ refuses every run written since `managerMode: caller`, with or without a host.)
 While the older version runs:
 
 - It does not know that the run exists. Its workspace counts as free, and a fan-out or parent step waiting for it sees it as missing.
-- It removes the script copies that `refresh_scripts` made for the run, as it does for any run it cannot read. Refresh them again.
+- It drops the script copies (`refresh_scripts`) and the worktree of any run it cannot read. A hosted run has neither: worktree isolation
+  is refused with a `host`, and `refresh_scripts` needs a worktree. For the same reason a host that only a role names, with every step
+  local, does not change the version: such a run may have a worktree. Should a hosted run have lost its copies all the same,
+  its next script step fails and says to refresh them; it does not run the script of the workspace instead.
 - Nobody watches the remote agent. Its result is read when the new version is back.

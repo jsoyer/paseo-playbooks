@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -36,6 +37,34 @@ describe("the version of a run with a step on another host", () => {
     const again = new RunStore(store.dir);
     await again.init();
     expect(again.get("run_x")!.version).toBe(2);
+  });
+
+  it("is not given for a host that only a role names: an older plugin would drop the worktree of a run it skips", async () => {
+    const { store } = await setup({ source: LOCAL });
+    await store.mutate("run_x", (run) => {
+      run.playbook.roles.implementer!.agent = { provider: "claude", model: "m", host: { serverId: "srv_gpu", cwd: "/r" } };
+      run.name = "changed";
+    });
+    expect((await onDisk(store)).version).toBe(1);
+    expect(store.hostedRuns()).toEqual([]);
+  });
+
+  it("fails a script step, and runs nothing else, when the run's refreshed copy of the scripts is gone", async () => {
+    const source = `${LOCAL}  - id: check\n    needs: [after]\n    script: { run: check.sh }\n`;
+    const { runtime, store } = await setup({ source, scripts: { "check.sh": "#!/bin/sh\ntouch ran\n" } });
+    const ran = path.join(store.get("run_x")!.workspaceDir, "ran");
+    await store.mutate("run_x", (run) => {
+      run.version = 2;
+      run.scripts = { sha: "a".repeat(40), dir: path.join(store.dir, "gone"), refreshedAt: new Date().toISOString(), source: "origin" };
+      run.steps.work!.status = "completed";
+      run.steps.after!.status = "completed";
+      run.steps.check!.status = "ready";
+    });
+    await (runtime as unknown as { tick(): Promise<void> }).tick();
+    const check = () => store.get("run_x")!.steps.check!;
+    await vi.waitFor(() => expect(check().attempts[0]?.endedAt).toBeTruthy());
+    expect(JSON.stringify(check().attempts[0])).toMatch(/refreshed scripts of this run are gone.*refresh_scripts/);
+    expect(existsSync(ran)).toBe(false);
   });
 
   it("is not given to a run without a host, which is saved with main's fields only", async () => {

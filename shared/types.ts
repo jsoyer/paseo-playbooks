@@ -1798,9 +1798,12 @@ export function stepHost(step: { agent?: AgentSettings; route?: { host?: StepHos
 /** The version of a run with an agent on another host. An older plugin, which would run that agent on its own daemon, accepts version 1 only and leaves the file alone. */
 export const HOSTED_RUN_VERSION = 2;
 
-/** Whether the run has, had or can get an agent on another host. Reads what is there: the store writes what it is given, whole or not. */
+/**
+ * Whether the run has, had or can get an agent on another host. Reads what is there: the store writes what it is given, whole or not.
+ * A host that only a role names does not count: such a run may have a worktree, which a plugin that skips the run would remove.
+ */
 export function isHostedRun(run: Pick<Run, "playbook" | "gates" | "steps">): boolean {
-  return Object.values(run.steps ?? {}).some((state) => state.attempts?.some((attempt) => attempt.host)) || namesHost([run.playbook?.steps, run.playbook?.roles, run.gates]);
+  return Object.values(run.steps ?? {}).some((state) => state.attempts?.some((attempt) => attempt.host)) || namesHost([run.playbook?.steps, run.gates]);
 }
 
 function namesHost(value: unknown): boolean {

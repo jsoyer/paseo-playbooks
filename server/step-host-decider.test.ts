@@ -162,7 +162,6 @@ describe("a gate's role decider on another host", () => {
     expect(writes.every((write) => write.version === 2)).toBe(true);
     const bare = structuredClone(made.store.get("run_x")!);
     for (const step of bare.playbook.steps) delete step.decider;
-    for (const role of Object.values(bare.playbook.roles)) role.agent = {};
     bare.gates[0]!.decider = { by: "role", role: "reviewer" };
     expect(isHostedRun(bare)).toBe(true);
     delete bare.gates[0]!.remoteDecider;
