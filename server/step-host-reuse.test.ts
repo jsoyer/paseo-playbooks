@@ -51,7 +51,6 @@ describe("reentry.reuse_agent: true on a step on another host", () => {
   });
 
   it.each([
-    ["busy", { status: "running" }, /unavailable or busy/],
     ["archived", { archivedAt: "now" }, /unavailable or busy/],
     ["in a turn", { activeTurn: { id: "t" } }, /unavailable or busy/],
     ["waiting for an answer", { pendingPermissions: [{ id: "p" }] }, /unavailable or busy/],
@@ -69,6 +68,14 @@ describe("reentry.reuse_agent: true on a step on another host", () => {
     expect(remote.agents.get("remote-2")!.sent).toHaveLength(1);
     expect(step().attempts[1]).toMatchObject({ agentId: "remote-2" });
     expect(history(store, "step_reentry_fallback")).toEqual([expect.stringMatching(reason)]);
+  });
+
+  it("starts a fresh agent when the previous one is busy, once that one stopped", async () => {
+    const { store, start, first } = await secondAttempt();
+    first.status = "running";
+    expect(await start()).toMatchObject({ agentId: "remote-2" });
+    expect(first).toMatchObject({ status: "idle", reloads: 1 });
+    expect(history(store, "step_reentry_fallback")).toEqual([expect.stringMatching(/unavailable or busy/)]);
   });
 
   it("starts a fresh agent when the previous turn did not finish, or ran on another model", async () => {

@@ -192,7 +192,7 @@ steps:
     try {
       const start = runtime.startStep("m", "run_x", "work", "").then(() => "started", (error: Error) => error.message);
       // Real time for the files, then the host's.
-      for (let n = 0; n < 200 && remote.create.mock.calls.length === 0; n++) await new Promise((resolve) => setImmediate(resolve));
+      for (const until = performance.now() + 5_000; performance.now() < until && remote.create.mock.calls.length === 0;) await new Promise((resolve) => setImmediate(resolve));
       expect(remote.create).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(3 * 60_000);
       vi.useRealTimers();
@@ -647,7 +647,8 @@ describe("a host that is given up", () => {
     remote.drop("connection lost");
     await settled("reported");
     await vi.waitFor(() => expect(history(store, "remote_agent_left")).toEqual([expect.stringMatching(/could not stop agent remote-1 on host "srv_gpu", which may still be running/)]));
-    expect(store.get("run_x")!.remoteStops).toBeUndefined();
+    // Kept, and asked for again: the agent may go on editing the checkout.
+    expect(store.get("run_x")!.remoteStops).toMatchObject([{ agentId: "remote-1", left: true }]);
   });
 
   it("does not cost the step when the SDK restores the link after 22.5 s (its fourth try)", async () => {

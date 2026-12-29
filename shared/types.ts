@@ -1503,7 +1503,9 @@ export const RunSchema = z.object({
     childSeq: z.record(z.string(), z.number().int()),
   }).optional(),
   /** Agents on other hosts that must stop working and have not confirmed it yet: asked again when the plugin starts. Absent when there is none. */
-  remoteStops: z.array(z.object({ agentId: z.string(), host: StepHostSchema, archive: z.boolean() })).optional(),
+  remoteStops: z.array(z.object({ agentId: z.string(), host: StepHostSchema, archive: z.boolean(),
+    /** When the stop was first asked for. */ since: z.string().optional(),
+    /** The history says that the agent may still be running. */ left: z.boolean().optional() })).optional(),
   /** State of each after-task, by id. Runs created before after-tasks have none. */
   after: z.record(z.string(), RunAfterTaskSchema).default({}),
   inbox: z.array(z.string()),

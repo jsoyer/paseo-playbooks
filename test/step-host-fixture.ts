@@ -301,7 +301,7 @@ export async function setup(options: { source?: string; /** `defaults/main.yaml`
   });
   const paseo = { ...local.api, hosts: { client, list: listHosts } };
   const open = async (runs = store) => {
-    const runtime = new Runtime(runs, { autoStartAgents: options.autoStart ?? false, remoteRetryMs: options.retryMs ?? 1, pollMs: 60_000, remoteScanMs: 5, remoteGiveUpMs: options.giveUpMs ?? 20, remoteStartPausesMs: options.startPausesMs ?? [1], ...(options.createMs ? { remoteCreateMs: options.createMs } : {}), ...(options.deciderMs ? { remoteDeciderMs: options.deciderMs } : {}) });
+    const runtime = new Runtime(runs, { autoStartAgents: options.autoStart ?? false, remoteRetryMs: options.retryMs ?? 1, pollMs: 60_000, remoteScanMs: 5, remoteStopMs: 60, remoteStopPausesMs: [10], remoteGiveUpMs: options.giveUpMs ?? 20, remoteStartPausesMs: options.startPausesMs ?? [1], ...(options.createMs ? { remoteCreateMs: options.createMs } : {}), ...(options.deciderMs ? { remoteDeciderMs: options.deciderMs } : {}) });
     runtimes.push(runtime);
     await runtime.attach(paseo as never);
     return runtime;
