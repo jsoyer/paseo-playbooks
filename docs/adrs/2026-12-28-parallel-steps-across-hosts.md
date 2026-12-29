@@ -21,9 +21,12 @@ do not. A remote step cannot be readonly, so the rule kept it from running next 
   editing step of the same run do not run together, whichever comes first: the second is refused with a message, and
   stays ready.
 - If the id cannot be read, the start is refused too.
+- Starts and nudges take their place in one line before they are checked, so of two at the same instant the first goes on.
+- A refused start is not a failure when the plugin made it: the step stays ready, the run's history says what it waits for
+  (`step_start_deferred`), and the plugin starts it as soon as the other step stops running. The manager is not told to do
+  anything, and a run without a manager goes on. A start or nudge a manager asked for is refused with the same message.
 
 ## Consequences
 
-- A refused start is reported like any other: the manager is told and starts the step later. A run without a manager
-  stops with the message. The fix is to remove the `host` or to order the steps with `needs`.
+- The two steps run one after the other in an order the playbook does not say. To choose it, order them with `needs`.
 - The check covers the steps of one run, as the loader's rule does.

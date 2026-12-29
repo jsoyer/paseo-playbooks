@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { block, REPORT, RESULT, setup } from "../test/step-host-fixture";
+import { block, history, REPORT, RESULT, setup } from "../test/step-host-fixture";
 
 const role = (name: string, agent: string) => `{ name: ${name}, ${agent} }`;
 const LOCAL = "agent: { tier: here }";
@@ -17,7 +17,8 @@ steps:
   - id: side
     role: ${side}
 `;
-const start = (source: string, options: { autoStart?: boolean } = {}) => setup({ source, ...options });
+const start = (source: string, options: { autoStart?: boolean; hostsError?: string } = {}) => setup({ source, ...options });
+const tick = (runtime: unknown) => (runtime as { tick(): Promise<void> }).tick();
 const REFUSED = /cannot run together: host "srv_local" is the plugin's own daemon/;
 
 describe("a step hosted on the plugin's own daemon and a local editing step", () => {
@@ -58,11 +59,47 @@ describe("a step hosted on the plugin's own daemon and a local editing step", ()
     expect(remote.agents.get("remote-1")!.sent).toHaveLength(1);
   });
 
-  it("tells the manager when the plugin starts them by itself", async () => {
-    const { runtime, store, local } = await start(parallel(role("implementer", HERE_BY_ID), role("implementer", LOCAL)), { autoStart: true });
-    await (runtime as unknown as { tick(): Promise<void> }).tick();
-    await vi.waitFor(() => expect(local.agents.get("m")!.sent.join("\n")).toMatch(REFUSED));
-    expect(Object.values(store.get("run_x")!.steps).map((state) => state.status).sort()).toEqual(["ready", "running"]);
+  it("start one after the other when the plugin starts them, without telling the manager to", async () => {
+    const { runtime, store, local, remote } = await start(parallel(role("implementer", HERE_BY_ID), role("implementer", LOCAL)), { autoStart: true });
+    await tick(runtime);
+    const statuses = () => Object.values(store.get("run_x")!.steps).map((state) => state.status);
+    expect(statuses()).toEqual(["running", "ready"]);
+    expect(history(store, "step_start_deferred")).toEqual([expect.stringMatching(/both may edit files.*starts "side" by itself once "work" has ended/)]);
+    await tick(runtime);
+    expect(history(store, "step_start_deferred")).toHaveLength(1);
+    remote.end("remote-1", block(RESULT));
+    await vi.waitFor(() => expect(store.get("run_x")!.steps.side!.status).toBe("running"));
+    expect(local.agents.get("m")!.sent.join("\n")).not.toMatch(/could not start|cannot run together|start_step/);
+  });
+
+  it("start one after the other in a run with no manager, which goes on", async () => {
+    const { store, runtime, local, remote } = await start(parallel(role("implementer", HERE_BY_ID), role("implementer", LOCAL), "manager: { mode: none }"));
+    await tick(runtime);
+    expect(store.get("run_x")).toMatchObject({ status: "running", steps: { work: { status: "running" }, side: { status: "ready", attempts: [] } } });
+    remote.end("remote-1", block(RESULT));
+    await vi.waitFor(() => expect(store.get("run_x")!.steps.side!.status).toBe("running"));
+    expect(store.get("run_x")!.steps.work!.status).toBe("completed");
+    expect(local.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("wait too in a run with no manager when the plugin cannot tell which daemon is its own", async () => {
+    const { store, runtime, remote } = await start(parallel(role("implementer", GPU), role("implementer", LOCAL), "manager: { mode: none }"), { hostsError: "no answer" });
+    await tick(runtime);
+    expect(store.get("run_x")).toMatchObject({ status: "running", steps: { side: { status: "ready" } } });
+    remote.end("remote-1", block(RESULT));
+    await vi.waitFor(() => expect(store.get("run_x")!.steps.side!.status).toBe("running"));
+  });
+
+  it.each(["nudge", "start"])("lets one through when a nudge and a start meet, the %s first", async (first) => {
+    const { runtime, store, remote } = await start(parallel(role("implementer", HERE_BY_ID), role("implementer", LOCAL)));
+    await runtime.startStep("m", "run_x", "work", "");
+    remote.end("remote-1", block(RESULT));
+    await vi.waitFor(() => expect(store.get("run_x")!.steps.work!.status).toBe("reported"));
+    const nudge = () => runtime.nudgeStep("run_x", "work", "more");
+    const begin = () => runtime.startStep("m", "run_x", "side", "");
+    const results = await Promise.allSettled((first === "nudge" ? [nudge, begin] : [begin, nudge]).map((act) => act()));
+    expect(results.map((result) => result.status)).toEqual(["fulfilled", "rejected"]);
+    expect(Object.values(store.get("run_x")!.steps).filter((state) => state.status === "running")).toHaveLength(1);
   });
 
   it("is refused too when the plugin cannot tell which daemon is its own", async () => {

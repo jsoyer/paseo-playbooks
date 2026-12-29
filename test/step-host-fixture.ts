@@ -45,7 +45,7 @@ interface FakeAgent { pending: PermissionRequest[]; id: string; options?: Record
 export function fakeDaemon(name: string) {
   const agents = new Map<string, FakeAgent>();
   /** `dropAnswers`: permission answers are sent and never arrive, as on a link that just died. `ignoreStops`: a host too slow to stop its agent yet. */
-  const state = { down: null as string | null, openError: null as string | null, dropAnswers: false, ignoreStops: false, originUrl: null as string | null, onRefresh: null as (() => Promise<void>) | null };
+  const state = { down: null as string | null, openError: null as string | null, dropAnswers: false, ignoreStops: false, originUrl: null as string | null, onRefresh: null as (() => Promise<void>) | null, /** Before a conversation is read. */ onTimeline: null as (() => Promise<void>) | null };
   const answers: PermissionAnswer[] = [];
   const opened: unknown[] = [];
   const guard = () => {
@@ -99,7 +99,7 @@ export function fakeDaemon(name: string) {
       if (state.ignoreStops) return;
       agents.get(id)!.archivedAt = "now";
     },
-    timeline: { refetch: async () => (guard(), { entries: agents.get(id)!.entries, hasOlder: false, startCursor: null }) },
+    timeline: { refetch: async () => (await state.onTimeline?.(), guard(), { entries: agents.get(id)!.entries, hasOlder: false, startCursor: null }) },
   });
   const create = vi.fn(async (options: Record<string, unknown>) => {
     guard();
@@ -201,7 +201,7 @@ function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
   return { api, cut: () => drop(connectionLost) };
 }
 
-export async function setup(options: { source?: string; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; reachable?: boolean; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
+export async function setup(options: { source?: string; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; reachable?: boolean; /** Why the plugin cannot list its hosts. */ hostsError?: string; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "step-host-run-"));
   temps.push(dir);
   const git = async (cwd: string, ...args: string[]) => void (await promisify(execFile)("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd }));
@@ -230,7 +230,10 @@ export async function setup(options: { source?: string; autoStart?: boolean; /**
   const local = fakeDaemon("local");
   const remote = fakeDaemon("remote");
   local.add("m");
-  const listHosts = vi.fn(async () => ({ self: { serverId: "srv_local" }, hosts: [] }));
+  const listHosts = vi.fn(async () => {
+    if (options.hostsError) throw new Error(options.hostsError);
+    return { self: { serverId: "srv_local" }, hosts: [] };
+  });
   /** Every client opened, oldest first. */
   const clients: Array<ReturnType<typeof clientOf>> = [];
   const client = vi.fn(async (serverId: string) => {

@@ -111,6 +111,14 @@ export class UserError extends Error {}
 /** A step could not run on its host: its attempt is already recorded as failed, so its retries decide what follows. */
 class RemoteStepError extends UserError {}
 
+/** A start refused only because another step edits the same checkout now: the step stays ready and the plugin starts it by itself later. */
+class SharedCheckoutError extends UserError {
+  /** `blocker`: the step (`runId/stepId`) that edits the checkout. */
+  constructor(message: string, readonly blocker: string) {
+    super(message);
+  }
+}
+
 class WorkspaceReadinessTimeout extends UserError {}
 
 // A clean wait with no dispatch in flight can use the step's bounded backoff.
@@ -780,6 +788,14 @@ export class Runtime {
   private readonly watches = new Map<string, ReturnType<typeof setTimeout>>();
   /** The daemon API of a step's host (ADR 2026-12-28-step-host). */
   private readonly hosts = new StepHosts(() => this.api());
+  /** Starts and nudges under way in runs with a hosted step, in order: of two that share a checkout, the first goes on. */
+  private readonly checkoutClaims: Array<{ key: string }> = [];
+  /** Steps (`runId/stepId`) the plugin starts once the step that edits their checkout, the value, has ended. */
+  private readonly checkoutWaits = new Map<string, string>();
+  /** Prompts sent to each agent on another host: `count` changes when one leaves and when it arrived, `open` are on their way. */
+  private readonly remoteSends = new Map<string, { count: number; open: number }>();
+  /** Turns of agents on another host that are being recorded: a nudge waits for that. */
+  private readonly remoteEnds = new Map<string, Promise<void>>();
   /** Agents created on another host by this plugin instance, known here before (and after) their attempt is in the store. */
   private readonly remoteAgents = new Map<string, { host: StepHost; runId: string }>();
   /** Remote step agents whose turn the plugin is waiting for. */
@@ -928,6 +944,11 @@ export class Runtime {
       // A run entering or leaving a dependency wait gives back or takes a place in the playbook cap (rate-limit.ts admittedRunIds).
       if ((runDependencyWait(before) === null) !== (runDependencyWait(after) === null)) this.kickLimits();
       if ((isActive(before) && !isActive(after)) || (!before.archivedAt && after.archivedAt) || running(after) < running(before) || before.priorityOverride !== after.priorityOverride) this.kickLimits();
+    });
+    // A step that shared a checkout with a waiting one ended (only runs with a hosted step ever wait).
+    store.onChange((before, after) => {
+      if (this.checkoutWaits.size === 0) return;
+      for (const [id, state] of Object.entries(before.steps)) if (state.status === "running" && after.steps[id]?.status !== "running") this.retryCheckoutWaits(`${after.id}/${id}`);
     });
     // Script steps with `wake_on` (script-wake.ts logic below): an internal listener, not an agent subscription.
     this.bus.onEmit((event) => {
@@ -4091,6 +4112,10 @@ export class Runtime {
             if ((error.hold.kind === "pace" || error.hold.kind === "headroom") && run.playbook.steps.some((step) => run.steps[step.id]?.status === "ready" && this.canPaceFallback(run, step))) continue;
             break;
           }
+          if (error instanceof SharedCheckoutError) {
+            await this.waitForCheckout(run.id, stepId, error);
+            continue;
+          }
           // Started by someone else meanwhile: nothing failed.
           const current = this.store.get(run.id);
           if (!current || !isActive(current) || isPaused(current) ||
@@ -4187,6 +4212,10 @@ export class Runtime {
           } catch (error) {
             // Its attempt is recorded as failed: the next pass applies it, with the step's retries.
             if (error instanceof RemoteStepError) continue;
+            if (error instanceof SharedCheckoutError) {
+              await this.waitForCheckout(runId, stepId, error);
+              continue;
+            }
             if (error instanceof RateHeldError) {
               if ((error.hold.kind === "pace" || error.hold.kind === "headroom") && run.playbook.steps.some((step) => run.steps[step.id]?.status === "ready" && this.canPaceFallback(run, step))) continue;
               break;
@@ -6116,7 +6145,8 @@ export class Runtime {
       try {
         started.push({ stepId, ...(await this.startStep(managerId, runId, stepId, "")) });
       } catch (error) {
-        failed.push({ stepId, error: errorText(error) });
+        if (error instanceof SharedCheckoutError) await this.waitForCheckout(runId, stepId, error);
+        else failed.push({ stepId, error: errorText(error) });
       }
     }
     return { started, failed };
@@ -6190,8 +6220,9 @@ export class Runtime {
     const startKey = `${runId}/${stepId}`;
     if (this.startingSteps.has(startKey)) throw new UserError(`step "${stepId}" is being started right now (the plugin starts ready agent steps by itself)`);
     this.startingSteps.add(startKey);
+    const claim = run.playbook.steps.some((candidate) => stepHost(candidate)) ? this.claimCheckout(startKey) : null;
     try {
-      if (run.playbook.steps.some((candidate) => stepHost(candidate))) await this.guardSharedCheckout(runId, stepId);
+      if (claim) await this.guardSharedCheckout(runId, stepId, claim, managerId === "" || engine.autoStarts(run, stepId) ? `The plugin starts "${stepId}" by itself` : `Start "${stepId}"`);
       if (isActive(run)) {
         const assertCurrent = () => {
           const current = this.store.get(runId);
@@ -6211,6 +6242,7 @@ export class Runtime {
     } finally {
       this.reservedQuota.delete(`pace-start:${startKey}`);
       this.startingSteps.delete(startKey);
+      if (claim) this.releaseCheckout(claim);
     }
   }
 
@@ -6449,27 +6481,60 @@ export class Runtime {
 
   /**
    * The loader lets a hosted and a local editing step overlap, since it cannot know which `serverId` is the plugin's own daemon
-   * (ADR 2026-12-28-parallel-steps-across-hosts). Refuses to run this step next to such a one. Of two steps starting at once, the
-   * first in `startingSteps` goes on: the other sees it here.
+   * (ADR 2026-12-28-parallel-steps-across-hosts). Refuses to run this step next to such a one. Of two that start or are nudged at
+   * once, the first claim goes on: the other sees it here. `next` says who does it later.
    */
-  private async guardSharedCheckout(runId: string, stepId: string): Promise<void> {
+  private async guardSharedCheckout(runId: string, stepId: string, claim: { key: string }, next: string): Promise<void> {
     const run = this.store.get(runId)!;
     const edits = (step: Step) => step.kind === "agent" && step.role !== undefined && !run.playbook.roles[step.role]?.readonly;
     const step = engine.stepDef(run, stepId);
     if (!edits(step)) return;
     const own = stepHost(step);
-    const starting = [...this.startingSteps];
-    const position = starting.indexOf(`${runId}/${stepId}`);
-    const before = new Set(position < 0 ? starting : starting.slice(0, position));
+    const before = new Set(this.checkoutClaims.slice(0, this.checkoutClaims.indexOf(claim)).map(({ key }) => key));
     for (const other of run.playbook.steps) {
       const host = own ?? stepHost(other);
       if (other.id === stepId || !host || !edits(other) || (own === null) === (stepHost(other) === null)) continue;
       if (run.steps[other.id]?.status !== "running" && !before.has(`${runId}/${other.id}`)) continue;
       const isOwn = await this.hosts.isOwnDaemon(host.serverId).catch((error: unknown) => {
-        throw new UserError(`step "${stepId}" cannot start next to "${other.id}": the plugin cannot tell whether host "${host.serverId}" is the plugin's own daemon: ${errorText(error)}`);
+        throw new SharedCheckoutError(`step "${stepId}" cannot start next to "${other.id}": the plugin cannot tell whether host "${host.serverId}" is the plugin's own daemon: ${errorText(error)}. ${next} once "${other.id}" has ended`, `${runId}/${other.id}`);
       });
-      if (isOwn) throw new UserError(`steps "${stepId}" and "${other.id}" both may edit files and cannot run together: host "${host.serverId}" is the plugin's own daemon. Start "${stepId}" once "${other.id}" has ended, or order them with needs`);
+      if (isOwn) throw new SharedCheckoutError(`steps "${stepId}" and "${other.id}" both may edit files and cannot run together: host "${host.serverId}" is the plugin's own daemon. ${next} once "${other.id}" has ended; to avoid this, order them with needs`, `${runId}/${other.id}`);
     }
+  }
+
+  private claimCheckout(key: string): { key: string } {
+    const claim = { key };
+    this.checkoutClaims.push(claim);
+    return claim;
+  }
+
+  private releaseCheckout(claim: { key: string }): void {
+    this.checkoutClaims.splice(this.checkoutClaims.indexOf(claim), 1);
+    const [runId, stepId] = claim.key.split("/") as [string, string];
+    // Its step did not come to run: nothing else would say that the checkout is free.
+    if (this.store.get(runId)?.steps[stepId]?.status !== "running") this.retryCheckoutWaits(claim.key);
+  }
+
+  /** Keeps a refused step ready for the plugin's next try, and says why in the run's history, once per step it waits for. */
+  private async waitForCheckout(runId: string, stepId: string, error: SharedCheckoutError): Promise<void> {
+    const key = `${runId}/${stepId}`;
+    const known = this.checkoutWaits.get(key) === error.blocker;
+    this.checkoutWaits.set(key, error.blocker);
+    if (known) return;
+    await this.store.mutate(runId, (run) => {
+      if (run.steps[stepId]?.status === "ready") engine.noteEvent(run, "step_start_deferred", stepId, error.message, nowIso());
+    });
+  }
+
+  /** `blocker` does not edit its checkout any more: the steps that waited for it are tried again in the next tick. */
+  private retryCheckoutWaits(blocker: string): void {
+    const freed = [...this.checkoutWaits].filter(([, by]) => by === blocker);
+    if (freed.length === 0) return;
+    for (const [key] of freed) this.checkoutWaits.delete(key);
+    const timer = setTimeout(() => {
+      if (!this.disposed) void this.tick().catch((error) => console.error("[playbooks] tick for a waiting step failed:", errorText(error)));
+    }, 0);
+    (timer as unknown as { unref?: () => void }).unref?.();
   }
 
   /** Agent settings of a step on another host, checked against that host's providers. */
@@ -6608,7 +6673,7 @@ export class Runtime {
     if (this.remoteWatches.has(agentId)) return;
     this.remoteWatches.add(agentId);
     void this.followRemoteStep(runId, stepId, agentId)
-      // Released first: handling the end may send the agent a new turn, which is waited for afresh.
+      // Released first: recording the end may send the agent a new turn, which is waited for afresh.
       .finally(() => this.remoteWatches.delete(agentId))
       .then((end) => end?.())
       .catch((error: unknown) => console.error(`[playbooks] could not follow step "${stepId}" of ${runId} on its host:`, errorText(error)));
@@ -6626,6 +6691,7 @@ export class Runtime {
       if (!attempt) return null;
       const { host } = attempt;
       let turn: RemoteTurn;
+      const sent = this.remoteSends.get(agentId)?.count;
       try {
         turn = await this.readRemoteTurn(host, agentId);
         failures = 0;
@@ -6637,14 +6703,24 @@ export class Runtime {
           await pause();
           continue;
         }
-        await this.onPermissionResolved(agentId, null, "its host was lost");
-        return () => this.failRemoteStep(runId, stepId, agentId, `lost contact with host "${host.serverId}" while agent ${agentId} was working: ${errorText(error)}`);
+        return this.recordRemoteEnd(agentId, async () => {
+          await this.onPermissionResolved(agentId, null, "its host was lost");
+          await this.failRemoteStep(runId, stepId, agentId, `lost contact with host "${host.serverId}" while agent ${agentId} was working: ${errorText(error)}`);
+        });
       }
       if (!this.remoteAttempt(runId, stepId, agentId)) return null;
       if (turn.kind === "ended") {
         const { turnEnd, text } = turn;
-        await this.onPermissionResolved(agentId, null, "the agent's turn ended");
-        return () => this.onRemoteTurnEnded(runId, stepId, agentId, turnEnd, text);
+        const sends = this.remoteSends.get(agentId);
+        // The agent was sent a prompt while this turn was read: another turn follows, whose result counts.
+        if (sends && (sends.open > 0 || sends.count !== sent)) {
+          await pause();
+          continue;
+        }
+        return this.recordRemoteEnd(agentId, async () => {
+          await this.onPermissionResolved(agentId, null, "the agent's turn ended");
+          await this.onRemoteTurnEnded(runId, stepId, agentId, turnEnd, text);
+        });
       }
       if (turn.kind === "permission") {
         for (const request of turn.requests) {
@@ -6653,6 +6729,31 @@ export class Runtime {
         }
         await pause();
       }
+    }
+  }
+
+  /** Announces, in the same turn as the decision, that this turn is being recorded; `remoteEnds` holds until it is. */
+  private recordRemoteEnd(agentId: string, record: () => Promise<void>): () => Promise<void> {
+    let done!: () => void;
+    const ending = new Promise<void>((resolve) => (done = resolve));
+    this.remoteEnds.set(agentId, ending);
+    return () => record().finally(() => {
+      if (this.remoteEnds.get(agentId) === ending) this.remoteEnds.delete(agentId);
+      done();
+    });
+  }
+
+  /** Sends a prompt to an agent on another host whose turn may be ending: the turn that is being waited for is then not its last. */
+  private async sendRemote(agentId: string, send: () => Promise<unknown>): Promise<void> {
+    const sends = this.remoteSends.get(agentId) ?? { count: 0, open: 0 };
+    this.remoteSends.set(agentId, sends);
+    sends.count += 1;
+    sends.open += 1;
+    try {
+      await send();
+    } finally {
+      sends.open -= 1;
+      sends.count += 1;
     }
   }
 
@@ -7651,6 +7752,17 @@ export class Runtime {
 
   /** Sends a follow-up to the current attempt's agent, in the same conversation. While paused, only a human may. */
   async nudgeStep(runId: string, stepId: string, message: string, byHuman = false, model?: ModelChoice): Promise<{ agentId: string; target: string } | void> {
+    if (!this.store.get(runId)?.playbook.steps.some((step) => stepHost(step))) return this.nudgeStepNow(runId, stepId, message, byHuman, model);
+    const claim = this.claimCheckout(`${runId}/${stepId}`);
+    try {
+      return await this.nudgeStepNow(runId, stepId, message, byHuman, model, claim);
+    } finally {
+      this.releaseCheckout(claim);
+    }
+  }
+
+  /** `claim`: only in a run with a hosted step. */
+  private async nudgeStepNow(runId: string, stepId: string, message: string, byHuman: boolean, model?: ModelChoice, claim?: { key: string }): Promise<{ agentId: string; target: string } | void> {
     const run = this.store.get(runId);
     if (!run) throw new UserError(`unknown run "${runId}"`);
     guardPlanning(run, stepId);
@@ -7664,11 +7776,18 @@ export class Runtime {
     if (engine.requireReview(run, stepId, nowIso(), true)) {
       throw new UserError("Unreviewed implementation instructions. Include them in a fresh plan review.");
     }
-    if (state.status === "reported" && run.playbook.steps.some((candidate) => stepHost(candidate))) await this.guardSharedCheckout(runId, stepId);
+    if (claim && state.status === "reported") await this.guardSharedCheckout(runId, stepId, claim, `Nudge "${stepId}"`);
     // Before the attempt is reopened: an unreachable host changes nothing.
     const api = await this.hosts.api(attempt.host).catch((error: unknown) => {
       throw new UserError(errorText(error));
     });
+    if (attempt.host) {
+      while (this.remoteEnds.has(attempt.agentId)) await this.remoteEnds.get(attempt.agentId);
+      const live = this.store.get(runId)?.steps[stepId];
+      const last = live?.attempts.at(-1);
+      // Its turn was recorded meanwhile: the nudge applies to what the step is now.
+      if (live?.status !== state.status || last?.n !== attempt.n || last.agentId !== attempt.agentId) return this.nudgeStepNow(runId, stepId, message, byHuman, model, claim);
+    }
     if (model) return this.moveStep(runId, stepId, message, await this.checkModelOn(attempt.host, model), attempt);
     if (state.status === "reported") {
       // The agent works again: its next turn end reports again (after a timeout, its report replaces the timeout failure).
@@ -7685,8 +7804,16 @@ export class Runtime {
     }
     engine.requireReview(this.store.get(runId)!, stepId, nowIso(), true);
     this.guardDispatch(runId, stepId, attempt.agentId, attempt.n);
-    await api.agents.ref(attempt.agentId).send(attempt.host ? `${message}\n\n${REMOTE_RESULT_RULE}` : message, { activeTurnBehavior: "steer" });
-    if (attempt.host) this.watchRemoteStep(runId, stepId, attempt.agentId);
+    if (attempt.host) {
+      try {
+        await this.sendRemote(attempt.agentId, () => api.agents.ref(attempt.agentId).send(`${message}\n\n${REMOTE_RESULT_RULE}`, { activeTurnBehavior: "steer" }));
+      } finally {
+        // Also when it could not be sent: the message may have arrived, and a step opened again is waited for either way.
+        this.watchRemoteStep(runId, stepId, attempt.agentId);
+      }
+      return;
+    }
+    await api.agents.ref(attempt.agentId).send(message, { activeTurnBehavior: "steer" });
   }
 
   /**
@@ -9008,7 +9135,11 @@ export class Runtime {
     if (!marked) return;
     try {
       this.guardDispatch(runId, stepId, agentId, attempt.n);
-      await this.sendStepContinuation(runId, stepId, agentId, () => api.agents.ref(agentId).send((attempt.host ? remoteSilenceReminder : silenceReminder)(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" }));
+      await this.sendStepContinuation(runId, stepId, agentId, async () => {
+        if (!attempt.host) return api.agents.ref(agentId).send(silenceReminder(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" });
+        if (this.remoteEnds.has(agentId) || !this.remoteAttempt(runId, stepId, agentId)) throw new Error("its turn just ended");
+        return this.sendRemote(agentId, () => api.agents.ref(agentId).send(remoteSilenceReminder(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" }));
+      });
     } catch (error) {
       console.error(`[playbooks] could not remind silent step "${stepId}" of ${runId}:`, errorText(error));
       return;

@@ -163,6 +163,71 @@ describe("a host that cannot take the step", () => {
   });
 });
 
+describe("a nudge that meets the end of the turn", () => {
+  const again = { ...RESULT, summary: "Second pass" };
+  /** A gate a test closes: whoever waits on it goes on once it is opened. */
+  const barrier = () => {
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    return { wait: vi.fn(() => opened), open };
+  };
+
+  it("keeps the step running for the new turn while the old one is being read", async () => {
+    const { runtime, remote, step, settled } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    const reading = barrier();
+    remote.state.onTimeline = reading.wait;
+    remote.end("remote-1", block(RESULT));
+    await vi.waitFor(() => expect(reading.wait).toHaveBeenCalled());
+    await runtime.nudgeStep("run_x", "work", "one more thing");
+    remote.state.onTimeline = null;
+    reading.open();
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.finish).toHaveLength(1));
+    expect(step()).toMatchObject({ status: "running", attempts: [{ report: null }] });
+    remote.end("remote-1", block(again));
+    await settled("reported");
+    expect(step().attempts).toMatchObject([{ report: { summary: "Second pass" } }]);
+    // The prompt and the nudge: the old turn was not taken for one without a result.
+    expect(remote.agents.get("remote-1")!.sent).toHaveLength(2);
+  });
+
+  it("opens the step again when the old turn was being recorded, and records the new one", async () => {
+    const { runtime, remote, store, step, settled } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.finish).toHaveLength(1));
+    const checking = barrier();
+    remote.state.onRefresh = checking.wait;
+    remote.end("remote-1", block(RESULT));
+    await vi.waitFor(() => expect(checking.wait).toHaveBeenCalled());
+    const nudged = runtime.nudgeStep("run_x", "work", "one more thing");
+    remote.state.onRefresh = null;
+    checking.open();
+    await nudged;
+    expect(step().status).toBe("running");
+    expect(history(store, "step_reopened")).toHaveLength(1);
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.finish).toHaveLength(1));
+    remote.end("remote-1", block(again));
+    await settled("reported");
+    expect(step().attempts).toMatchObject([{ report: { summary: "Second pass" } }]);
+  });
+
+  it("records the old turn when the nudge could not be sent", async () => {
+    const { runtime, remote, clients, step, settled } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    const reading = barrier();
+    remote.state.onTimeline = reading.wait;
+    remote.end("remote-1", block(RESULT));
+    await vi.waitFor(() => expect(reading.wait).toHaveBeenCalled());
+    const ref = clients[0]!.api.agents.ref;
+    clients[0]!.api.agents.ref = (id: string) => ({ ...ref(id), send: async () => Promise.reject(new Error("refused")) });
+    await expect(runtime.nudgeStep("run_x", "work", "one more thing")).rejects.toThrow("refused");
+    remote.state.onTimeline = null;
+    reading.open();
+    await settled("reported");
+    expect(step().attempts).toMatchObject([{ report: REPORT }]);
+  });
+});
+
 describe("a connection that died while its host came back", () => {
   /** The first attempt ended; the client it used is dead, and the host takes new ones. */
   const afterOutage = async () => {

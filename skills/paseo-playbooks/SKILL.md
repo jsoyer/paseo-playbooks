@@ -193,7 +193,7 @@ tiers:
   `deny`), so an unattended run needs that setting or a `mode` that does not ask. A gate whose host cannot be reached stays open. Questions and plans are answered by a human in the agent's conversation on its host.
 - The panel opens its conversation on its host, when the app is connected to that host.
 - It may run at the same time as an editing step on another host, or as a local one. If its `serverId` is the plugin's own daemon, the
-  two do not run together: the second start is refused.
+  two do not run together: the second waits, and the plugin starts it by itself once the first has ended.
 - A model override (`start_step`, `nudge_step`, `restart_run`) keeps the host. Another tier brings its own host, or none.
 - Provider fallback and agent reuse do not apply, and its tokens are not counted.
 
