@@ -1050,6 +1050,16 @@ export function reopenAttempt(run: Run, stepId: string, now: string): Attempt {
   return attempt;
 }
 
+/** Undoes `reopenAttempt` when the message that was to start the new turn never left: the attempt is again as `before`. */
+export function closeAttemptAgain(run: Run, stepId: string, before: Attempt, why: string, now: string): void {
+  const state = runStep(run, stepId);
+  const attempt = state.attempts.at(-1);
+  if (state.status !== "running" || attempt?.n !== before.n || attempt.agentId !== before.agentId) return;
+  state.attempts[state.attempts.length - 1] = structuredClone(before);
+  state.status = "reported";
+  log(run, now, "step_reopen_undone", stepId, `attempt ${before.n}: ${why}`);
+}
+
 export function defaultTransition(step: Step, outcome: string) {
   if (step.on[outcome]) return step.on[outcome]!;
   if (step.kind === "gate") return outcomeTransition(step, outcome);

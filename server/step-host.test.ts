@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { block, connectionLost, history, HOST, playbook, REPORT, RESULT, setup } from "../test/step-host-fixture";
+import { answerLost, block, connectionLost, history, HOST, playbook, REPORT, RESULT, setup } from "../test/step-host-fixture";
 import { CreationClient } from "../node_modules/@getpaseo/client/dist/creation/index.js";
 import { restartRun as engineRestart } from "./engine";
 import { runFull } from "./tools";
@@ -377,7 +377,8 @@ describe("a connection that died while its host came back", () => {
       return api;
     });
     await expect(runtime.startStep("m", "run_x", "work", "")).rejects.toThrow(/attempt 2 failed: Paseo host "srv_gpu" cannot be reached: Transport not connected/);
-    expect(client).toHaveBeenCalledTimes(2);
+    // One new connection to stop the agent of the first attempt, one for the start.
+    expect(client).toHaveBeenCalledTimes(3);
     expect(step().attempts[1]!.report!.summary).not.toMatch(/could not start an agent/);
     expect(local.create).not.toHaveBeenCalled();
   });
@@ -501,5 +502,250 @@ describe("a local step", () => {
     expect(remote.create).not.toHaveBeenCalled();
     expect(step().attempts[0]).not.toHaveProperty("host");
     expect((runFull(store.get("run_x")!) as { steps: Record<string, unknown> }).steps.work).not.toHaveProperty("host");
+  });
+});
+
+describe("a message whose answer is lost", () => {
+  /** The message arrives; its answer does not. The SDK marks that. */
+  const loseSendAnswer = (remote: Awaited<ReturnType<typeof setup>>["remote"], which: (text: string) => boolean) => {
+    const original = remote.api.agents.ref;
+    const wrap = (send: (text: string) => Promise<void>) => async (text: string) => {
+      await send(text);
+      if (which(text)) throw answerLost();
+    };
+    remote.api.agents.ref = (id: string) => ({ ...original(id), send: wrap(original(id).send) });
+    const create = remote.create.getMockImplementation()!;
+    remote.create.mockImplementation(async (options) => {
+      const agent = await create(options);
+      return { ...agent, send: wrap(agent.send) };
+    });
+  };
+
+  it("nudge: the reopened step is still followed", async () => {
+    const { runtime, remote, step, settled } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    remote.end("remote-1", block({ ...RESULT, summary: "first" }));
+    await settled("reported");
+    loseSendAnswer(remote, (text) => text.startsWith("Also"));
+    await expect(runtime.nudgeStep("run_x", "work", "Also the docs")).rejects.toThrow(/"srv_gpu" cannot be reached/);
+    expect(remote.agents.get("remote-1")!.sent).toHaveLength(2);
+    expect(step().status).toBe("running");
+    remote.end("remote-1", block({ ...RESULT, summary: "second" }));
+    await vi.waitFor(() => expect(step()).toMatchObject({ status: "reported", attempts: [{ report: { summary: "second" } }] }));
+  });
+
+  it("nudge: a message that never left puts the step back as it was, unread", async () => {
+    const { runtime, remote, store, step, settled } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    remote.end("remote-1", block(RESULT));
+    await settled("reported");
+    const before = structuredClone(step());
+    const reads = vi.fn(async () => undefined);
+    const original = remote.api.agents.ref;
+    remote.api.agents.ref = (id: string) => ({ ...original(id), send: async () => Promise.reject(connectionLost()) });
+    await expect(runtime.nudgeStep("run_x", "work", "Also the docs")).rejects.toThrow(/"srv_gpu" cannot be reached/);
+    expect(step()).toEqual(before);
+    expect(history(store, "step_reopen_undone")).toHaveLength(1);
+    remote.state.onTimeline = reads;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(reads).not.toHaveBeenCalled();
+    expect(step()).toEqual(before);
+  });
+
+  it("move to another model: the new agent is followed, the old one is archived", async () => {
+    const { runtime, remote, step } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    loseSendAnswer(remote, () => true);
+    await expect(runtime.nudgeStep("run_x", "work", "", false, { target: "claude/remote-only" })).rejects.toThrow(/cannot be reached/);
+    expect(step().attempts[0]!.agentId).toBe("remote-2");
+    remote.end("remote-2", block(RESULT));
+    await vi.waitFor(() => expect(step().status).toBe("reported"));
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.archivedAt).toBe("now"));
+  });
+
+  it("move to another model: a prompt that never left fails the attempt", async () => {
+    const { runtime, remote, step } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    const create = remote.create.getMockImplementation()!;
+    remote.create.mockImplementation(async (options) => ({ ...(await create(options)), send: async () => Promise.reject(connectionLost()) }));
+    await expect(runtime.nudgeStep("run_x", "work", "", false, { target: "claude/remote-only" })).rejects.toThrow(/moved to claude\/remote-only/);
+    expect(step()).toMatchObject({ status: "reported", attempts: [{ agentId: "remote-2", report: { outcome: "failure" } }] });
+  });
+
+  it("start: the agent that got the prompt is stopped", async () => {
+    const { runtime, remote, step } = await setup();
+    loseSendAnswer(remote, () => true);
+    await expect(runtime.startStep("m", "run_x", "work", "")).rejects.toThrow();
+    expect(step().status).toBe("reported");
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.status).toBe("idle"));
+  });
+});
+
+describe("a host that is given up", () => {
+  it("has its agent stopped, or the run says that it may still work", async () => {
+    const { runtime, store, remote, settled } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.finish).toHaveLength(1));
+    remote.drop("connection lost");
+    await settled("reported");
+    await vi.waitFor(() => expect(history(store, "remote_agent_left")).toEqual([expect.stringMatching(/could not stop agent remote-1 on host "srv_gpu", which may still be running/)]));
+    expect(store.get("run_x")!.remoteStops).toBeUndefined();
+  });
+
+  it("does not cost the step when the SDK restores the link after 22.5 s (its fourth try)", async () => {
+    const { runtime, remote, step } = await setup();
+    // The real times between two failed reads and before a host is given up.
+    const { options } = runtime as unknown as { options: { remoteRetryMs?: number; remoteGiveUpMs?: number } };
+    delete options.remoteRetryMs;
+    delete options.remoteGiveUpMs;
+    await runtime.startStep("m", "run_x", "work", "");
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.finish).toHaveLength(1));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const pass = async (ms: number) => {
+        for (let at = 0; at < ms; at += 500) {
+          await vi.advanceTimersByTimeAsync(500);
+          for (let n = 0; n < 5; n++) await new Promise((resolve) => setImmediate(resolve));
+        }
+      };
+      remote.drop("connection lost");
+      await pass(22_500);
+      remote.state.down = null;
+      await pass(10_000);
+      expect(step().status).toBe("running");
+      // Given up after five minutes, not before.
+      remote.drop("connection lost");
+      await pass(4.5 * 60_000);
+      expect(step().status).toBe("running");
+      await pass(60_000);
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(() => expect(step().status).toBe("reported"));
+  });
+
+  it("gets a new connection for a running step after a few failed reads", async () => {
+    const { runtime, remote, clients, step, settled } = await setup({ giveUpMs: 2_000 });
+    await runtime.startStep("m", "run_x", "work", "");
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.finish).toHaveLength(1));
+    clients[0]!.cut();
+    await vi.waitFor(() => expect(clients).toHaveLength(2));
+    remote.end("remote-1", block(RESULT));
+    await settled("reported");
+    expect(step().attempts).toMatchObject([{ report: REPORT }]);
+  });
+
+  it("does not have the next attempt start next to its agent on the same checkout", async () => {
+    const { runtime, remote, settled } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.finish).toHaveLength(1));
+    remote.drop("connection lost");
+    await settled("reported");
+    remote.state.down = null;
+    remote.agents.get("remote-1")!.status = "running";
+    await runtime.completeStep("m", "run_x", "work", { outcome: "failure" });
+    let first: string | null = null;
+    const create = remote.create.getMockImplementation()!;
+    remote.create.mockImplementation(async (options) => {
+      const agent = remote.agents.get("remote-1")!;
+      first = agent.archivedAt ? "archived" : agent.status;
+      return create(options);
+    });
+    await runtime.startStep("m", "run_x", "work", "");
+    expect(first).toBe("idle");
+  });
+
+  it("stops an agent that is still starting", async () => {
+    // Interrupted, not archived.
+    const { runtime, remote } = await setup({ source: playbook().replace("agent: { tier: gpu }", "agent: { tier: gpu }, archive_agents: false") });
+    await runtime.startStep("m", "run_x", "work", "");
+    remote.agents.get("remote-1")!.status = "initializing";
+    await runtime.cancelRun("run_x", "stop", null);
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.reloads).toBe(1));
+  });
+
+  it("does not hide the agent of an earlier attempt behind one that never started", async () => {
+    const { runtime, remote, settled } = await setup({ source: playbook({ retries: 3 }) });
+    await runtime.startStep("m", "run_x", "work", "");
+    remote.end("remote-1", block({ outcome: "failure", summary: "no", outputs: {}, branch: null }));
+    await settled("reported");
+    await runtime.completeStep("m", "run_x", "work", { outcome: "failure" });
+    remote.state.openError = "busy";
+    await expect(runtime.startStep("m", "run_x", "work", "")).rejects.toThrow();
+    remote.state.openError = null;
+    await runtime.completeStep("m", "run_x", "work", { outcome: "failure" });
+    await runtime.startStep("m", "run_x", "work", "");
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.archivedAt).not.toBeNull());
+  });
+
+  it("does not use up the retries of a run with no manager at once", async () => {
+    const { runtime, store, client, step } = await setup({ reachable: false, startPausesMs: [150], source: playbook({ mode: "none", retries: 1 }) });
+    await vi.waitFor(() => expect(step().attempts).toHaveLength(1));
+    const tick = () => (runtime as unknown as { tick(): Promise<void> }).tick();
+    await tick();
+    await tick();
+    expect(client).toHaveBeenCalledTimes(1);
+    expect(store.get("run_x")!.status).toBe("running");
+    await vi.waitFor(() => expect(store.get("run_x")!.status).toBe("failed"));
+    expect(step().attempts).toHaveLength(2);
+  });
+
+  it("uses a retry, and does not stop a run with no manager, when it does not answer the check of a mode", async () => {
+    const source = playbook({ mode: "none", retries: 1 }).replace("agent: { tier: gpu }", "route: { provider: claude, model: remote-only, mode: bypassPermissions, require_mode: true, host: { serverId: srv_gpu, cwd: /home/me/repo } }");
+    const { runtime, store, remote, step } = await setup({ source, reachable: false, startPausesMs: [60_000] });
+    await vi.waitFor(() => expect(step().attempts).toHaveLength(1));
+    await runtime.dispose();
+    remote.api.providers.listModes = async () => Promise.reject(Object.assign(new Error("No response to list_provider_modes after 60000ms"), { code: "DAEMON_REQUEST_TIMEOUT" }));
+    expect(store.get("run_x")!.status).toBe("running");
+  });
+
+  it("is not asked in a tight loop when it answers every wait at once", async () => {
+    const { runtime, remote } = await setup({ retryMs: 40 });
+    await runtime.startStep("m", "run_x", "work", "");
+    const wait = vi.fn(async () => ({ status: "timeout" as const }));
+    const original = remote.api.agents.ref;
+    remote.api.agents.ref = (id: string) => ({ ...original(id), waitForFinish: wait });
+    remote.end("remote-1", null, "timeout");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(wait.mock.calls.length).toBeGreaterThan(0);
+    expect(wait.mock.calls.length).toBeLessThan(10);
+  });
+
+  it("is not needed to end two runs together", async () => {
+    const { runtime, store, addRun, remote } = await setup();
+    await addRun("run_y");
+    await runtime.startStep("m", "run_x", "work", "");
+    await runtime.startStep("m", "run_y", "work", "");
+    remote.end("remote-1", block({ ...RESULT, summary: "x" }));
+    remote.end("remote-2", block({ ...RESULT, summary: "y" }));
+    await vi.waitFor(() => expect(["run_x", "run_y"].map((id) => store.get(id)!.steps.work!.attempts[0]!.report?.summary)).toEqual(["x", "y"]));
+  });
+
+  it("stops the remote agent when the run's workspace is removed", async () => {
+    const { runtime, remote } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    await runtime.onWorkspaceArchived("ws");
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.archivedAt ?? remote.agents.get("remote-1")!.reloads).toBeTruthy());
+  });
+});
+
+describe("the end of a turn that cannot be recorded", () => {
+  it("is recorded again after one failed write", async () => {
+    const { runtime, store, remote, step } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.finish).toHaveLength(1));
+    vi.spyOn(store, "mutate").mockRejectedValueOnce(Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }));
+    remote.end("remote-1", block(RESULT));
+    await vi.waitFor(() => expect(step().status).toBe("reported"));
+    expect(step().attempts).toMatchObject([{ report: REPORT }]);
+  });
+
+  it("fails the step in the end", async () => {
+    const { runtime, remote, step, settled } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    vi.spyOn(runtime as unknown as { onRemoteTurnEnded(): Promise<void> }, "onRemoteTurnEnded").mockRejectedValue(new Error("boom"));
+    remote.end("remote-1", block(RESULT));
+    await settled("reported");
+    expect(step().attempts[0]!.report).toMatchObject({ outcome: "failure", summary: expect.stringMatching(/could not record the result of agent remote-1: boom/) });
   });
 });

@@ -30,6 +30,12 @@ export function lostConnection(error: unknown): Error | null {
   return null;
 }
 
+/** Whether a message surely did not leave: the SDK marks a request it sent and got no answer to (`outcome: "unknown"`). */
+export function neverSent(error: unknown): boolean {
+  const lost = lostConnection(error);
+  return lost !== null && (lost as Error & { outcome?: string }).outcome !== "unknown";
+}
+
 /**
  * Waits for a call to a host for at most `ms`, then the host counts as unreachable: the SDK can wait for a lost connection to come
  * back, for as long as that takes. A value that arrives later goes to `late`.
@@ -106,6 +112,12 @@ export class StepHosts {
       const lost = lostConnection(error);
       throw lost ? new HostUnreachableError(host.serverId, lost) : error;
     }
+  }
+
+  /** After several failed reads: the next call to this host opens a new connection when the present one is lost. */
+  renew(host: Pick<StepHost, "serverId">): void {
+    const api = this.clients.get(host.serverId)?.api;
+    if (api) this.retire(host.serverId, api);
   }
 
   /** Forgets a client, unless another call replaced it already. It is closed later: it may have reconnected, with others' calls on it. */

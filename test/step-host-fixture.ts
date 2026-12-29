@@ -165,6 +165,8 @@ export function fakeDaemon(name: string) {
 
 /** What the SDK's client throws once its connection dropped, until it reconnects by itself. */
 export const connectionLost = () => Object.assign(new Error("Transport not connected"), { name: "DaemonConnectionError", code: "DAEMON_CONNECTION_LOST" });
+/** The same for a request that had been sent: the host may have carried it out. */
+export const answerLost = () => Object.assign(connectionLost(), { outcome: "unknown" });
 
 /** One client of a daemon, with its own connection: `cut` drops it until `restore`, while the daemon and its other clients go on. As in the SDK, a call on a lost connection fails with a code, except two: creating an agent waits for the connection to come back, and a permission answer throws a plain error. */
 function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
@@ -232,7 +234,7 @@ function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
   return { api, cut: () => drop(connectionLost), restore };
 }
 
-export async function setup(options: { source?: string; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; /** How long the creation of a remote agent may take. */ createMs?: number; reachable?: boolean; /** Why the plugin cannot list its hosts. */ hostsError?: string; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
+export async function setup(options: { source?: string; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; /** How long a host may stay out of reach. */ giveUpMs?: number; startPausesMs?: number[]; /** How long the creation of a remote agent may take. */ createMs?: number; reachable?: boolean; /** Why the plugin cannot list its hosts. */ hostsError?: string; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "step-host-run-"));
   temps.push(dir);
   const git = async (cwd: string, ...args: string[]) => void (await promisify(execFile)("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd }));
@@ -275,7 +277,7 @@ export async function setup(options: { source?: string; autoStart?: boolean; /**
   });
   const paseo = { ...local.api, hosts: { client, list: listHosts } };
   const open = async (runs = store) => {
-    const runtime = new Runtime(runs, { autoStartAgents: options.autoStart ?? false, remoteRetryMs: options.retryMs ?? 1, pollMs: 60_000, remoteScanMs: 5, ...(options.createMs ? { remoteCreateMs: options.createMs } : {}) });
+    const runtime = new Runtime(runs, { autoStartAgents: options.autoStart ?? false, remoteRetryMs: options.retryMs ?? 1, pollMs: 60_000, remoteScanMs: 5, remoteGiveUpMs: options.giveUpMs ?? 20, remoteStartPausesMs: options.startPausesMs ?? [1], ...(options.createMs ? { remoteCreateMs: options.createMs } : {}) });
     runtimes.push(runtime);
     await runtime.attach(paseo as never);
     return runtime;

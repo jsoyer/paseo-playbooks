@@ -183,7 +183,7 @@ tiers:
   checkable (no `origin`, no access, another repository): the step goes on. `get_run` gives `branch` and
   `branchCheck: { result: found | missing | unverified, detail?, commit? }`; `unverified` means nobody saw the branch, so check it before
   relying on it. The plugin does not fetch it. Declare an output for the branch when a later step needs it.
-- A host that is not connected, or stops answering, fails the attempt with a message naming it (the step's `retries` apply). The step
+- A host that is not connected, or stops answering for 5 minutes, fails the attempt with a message naming it (the step's `retries` apply). The step
   never runs on the local daemon instead. "cannot be reached" is about the connection; "could not start an agent" is the host refusing.
 - After a restart of the plugin's daemon the plugin does nothing until its first local event: an agent turn on that daemon, a playbook
   tool call, or the panel being opened. Until then a remote step that has finished still shows `running`. Open the panel to wake it,

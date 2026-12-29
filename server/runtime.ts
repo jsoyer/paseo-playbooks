@@ -85,7 +85,7 @@ import { isUnstartedAttempt, stepHost, unstartedAttemptId, type BranchCheck, typ
 import { REMOTE_RESULT_RULE, remoteReportReminder, remoteSilenceReminder, remoteStepSystemPrompt } from "./prompts";
 import { finalAssistantText, parseRemoteResult, type RemoteResult } from "./remote-result";
 import { branchNameProblem } from "./branch-name";
-import { HostUnreachableError, lostConnection, StepHosts, withinDeadline } from "./step-hosts";
+import { HostUnreachableError, lostConnection, neverSent, StepHosts, withinDeadline } from "./step-hosts";
 import { listRemoteAgents, subagentsOf } from "./remote-agents";
 import { appliedPolicy, denyMessage, oneTimeRule, describePermission, describeQuestion, type PermissionRequestLike } from "./permissions";
 import { renderTemplate, templateRefs } from "../shared/vars";
@@ -259,12 +259,22 @@ const REMOTE_RETRY_MS = 5_000;
 /** How long a host may take to open the workspace, or to create the agent, of a step. The SDK's own limit on one call is 60 s. */
 const REMOTE_OPEN_MS = 90_000;
 const REMOTE_CREATE_MS = 120_000;
+/** How long the next attempt waits for the agents of earlier ones to stop. */
+const REMOTE_STOP_MS = 15_000;
+/** How long the plugin waits before it starts a step again whose host did not take it, by the number of such attempts in a row. */
+const REMOTE_START_PAUSES_MS = [30_000, 120_000, 300_000];
+/** A turn whose end could not be recorded (a full disk) is recorded again this many times, each after a longer pause. */
+const REMOTE_RECORD_TRIES = 8;
 /** Between two looks for requests of a remote step agent's own subagents: the wait on the step agent does not report them. */
 const REMOTE_SCAN_MS = 15_000;
 /** Between the reads that confirm a permission answer on another host: `respondToPermission` only sends it. */
 const REMOTE_CONFIRM_MS = [100, 400, 1_000, 2_000, 4_000];
 /** Failed reads in a row after which a running remote step fails. */
 const REMOTE_READ_FAILURES = 5;
+/** And only when no read succeeded for this long. */
+const REMOTE_GIVE_UP_MS = 5 * 60_000;
+/** After this many failed reads in a row, and again after as many, a lost connection is replaced instead of waiting for it. */
+const REMOTE_RENEW_FAILURES = 3;
 
 type RemoteTurn = { kind: "running" } | { kind: "permission"; requests: PermissionRequestLike[] } | { kind: "ended"; turnEnd: "completed" | "failed" | "lost"; text: string | null };
 
@@ -894,7 +904,7 @@ export class Runtime {
 
   constructor(
     private readonly store: RunStore,
-    private readonly options: { dataDir?: string; /** Tests: between two reads of a remote step agent that failed (default 5 s). */ remoteRetryMs?: number; /** Tests: how long a host may take to create an agent (default 2 min). */ remoteCreateMs?: number; /** Tests: between two looks at the subagents of a remote step agent (default 15 s). */ remoteScanMs?: number; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; stepReadinessMs?: number; workspaceRetryDelaysMs?: readonly number[] } = {},
+    private readonly options: { dataDir?: string; /** Tests: between two reads of a remote step agent that failed (default 5 s). */ remoteRetryMs?: number; /** Tests: how long a host may stay out of reach while its agent works (default 5 min). */ remoteGiveUpMs?: number; /** Tests: the pauses before a step is started again whose host did not take it. */ remoteStartPausesMs?: readonly number[]; /** Tests: how long a host may take to create an agent (default 2 min). */ remoteCreateMs?: number; /** Tests: between two looks at the subagents of a remote step agent (default 15 s). */ remoteScanMs?: number; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; stepReadinessMs?: number; workspaceRetryDelaysMs?: readonly number[] } = {},
     private readonly discovery?: StepDiscovery,
   ) {
     const dir = options.dataDir ?? path.dirname(store.dir);
@@ -1192,6 +1202,9 @@ export class Runtime {
         console.error(`[playbooks] recovery of cancellation cleanup for ${run.id} failed:`, errorText(error));
       }
     }
+    for (const run of this.store.list()) {
+      for (const stop of run.remoteStops ?? []) void this.finishRemoteStop(run.id, stop).catch((error: unknown) => console.error(`[playbooks] could not record the stop of agent ${stop.agentId}:`, errorText(error)));
+    }
     // Logged before anything ticks: a step found ready now was dropped by the previous plugin process.
     await this.logRecoveredSteps().catch((error) => console.error("[playbooks] recovery log failed:", errorText(error)));
     for (const run of this.store.list()) {
@@ -1262,9 +1275,9 @@ export class Runtime {
           continue;
         }
         if (attempt.host) {
-          // This daemon's restart did not cut a turn on another host: wait for it again, or read what it finished meanwhile.
-          this.armTimeout(run, stepId);
-          this.watchRemoteStep(run.id, stepId, attempt.agentId);
+          // This daemon's restart did not cut a turn on another host: wait for it again, or read what it finished meanwhile. Its
+          // deadline may have passed since: it counts once the host says that the agent still works.
+          this.watchRemoteStep(run.id, stepId, attempt.agentId, { armTimeout: true });
           continue;
         }
         const agent = await this.api().agents.ref(attempt.agentId).refresh().catch(() => null);
@@ -2534,7 +2547,7 @@ export class Runtime {
       }
       const remote = this.remoteOf(agentId);
       if (remote) {
-        void this.stopRemoteAgent(agentId, remote, "reload");
+        await this.stopRemoteAgent(agentId, remote, false);
         continue;
       }
       const agent = this.api().agents.ref(agentId);
@@ -2559,8 +2572,7 @@ export class Runtime {
     if (isUnstartedAttempt(agentId)) return;
     const remote = this.remoteOf(agentId);
     if (remote) {
-      // Not awaited: a host that is slow or gone must not hold the run.
-      void this.stopRemoteAgent(agentId, remote, "archive");
+      await this.stopRemoteAgent(agentId, remote, true);
       return;
     }
     const agent = this.api().agents.ref(agentId);
@@ -4166,6 +4178,7 @@ export class Runtime {
         if (this.autoStartFailed.has(key) || this.startingSteps.has(key) ||
             (this.workspaceRetries.get(key)?.nextAt ?? 0) > Date.now()) continue;
         if (stepHost(engine.stepDef(run, stepId))) {
+          if (this.remoteStartPaused(run, stepId)) continue;
           this.startDetached(run.id, stepId, () => this.startStep(run.managerAgentId, run.id, stepId, ""), (error) => this.leaveToManager(run.id, stepId, error));
           continue;
         }
@@ -4296,6 +4309,7 @@ export class Runtime {
           const key = `${runId}/${stepId}`;
           if (this.startingSteps.has(key) || (this.workspaceRetries.get(key)?.nextAt ?? 0) > Date.now()) continue;
           if (stepHost(step)) {
+            if (this.remoteStartPaused(run, stepId)) continue;
             this.startDetached(runId, stepId, () => this.startStep("", runId, stepId, ""), async (error) => {
               const current = this.store.get(runId);
               if (!current || !isActive(current) || isPaused(current)) return;
@@ -6658,7 +6672,7 @@ export class Runtime {
         title: `${run.playbook.title} · ${role.title} #${attemptNo}`,
         labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: step.id, "playbooks/attempt": String(attemptNo) },
       });
-      const agent = await withinDeadline(creating, this.options.remoteCreateMs ?? REMOTE_CREATE_MS, host.serverId, "create the agent", (late) => void this.stopRemoteAgent(late.id, { host, runId: run.id }, "archive"));
+      const agent = await withinDeadline(creating, this.options.remoteCreateMs ?? REMOTE_CREATE_MS, host.serverId, "create the agent", (late) => void this.stopRemoteAgent(late.id, { host, runId: run.id }, true));
       this.remoteAgents.set(agent.id, { host, runId: run.id });
       return agent;
     } catch (error) {
@@ -6691,6 +6705,7 @@ export class Runtime {
     let target = chosen?.target ?? "";
     let agent: Awaited<ReturnType<Runtime["createRemoteStepAgent"]>>;
     try {
+      await this.quietRemoteAgents(run.id, stepId, this.earlierRemoteAgents(run, stepId, attemptNo));
       const config = await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, chosen));
       target = config.provider;
       const live = this.store.get(run.id);
@@ -6699,7 +6714,9 @@ export class Runtime {
       }
       agent = await this.createRemoteStepAgent(run, step, host, attemptNo, config);
     } catch (error) {
-      if (!(error instanceof HostUnreachableError || error instanceof RemoteStepError)) throw error;
+      // The host did not answer a check (`cause`): its fault, not the playbook's. A start the plugin's own stop cut is no failure.
+      const unanswered = error instanceof UserError && error.cause !== undefined;
+      if (this.disposed || !(error instanceof HostUnreachableError || error instanceof RemoteStepError || unanswered)) throw error;
       const id = unstartedAttemptId(run.id, stepId, attemptNo);
       await begin(id, target, (attempt) => void (attempt.report = { outcome: "failure", summary: errorText(error), outputs: {} }));
       await this.onStepTurnEnded(run.id, id, "failed");
@@ -6709,7 +6726,7 @@ export class Runtime {
     try {
       started = await begin(agent.id, target, (attempt) => attempt.agents.push({ agentId: agent.id, target, at: attempt.startedAt, why: chosen ? "model" : "chain" }));
     } catch (error) {
-      await this.archiveStepAgent(agent.id);
+      await this.stopRemoteAgent(agent.id, { host, runId: run.id }, true);
       throw error;
     }
     this.clearWorkspaceRetry(`${run.id}/${stepId}`);
@@ -6722,7 +6739,10 @@ export class Runtime {
     }
     this.armTimeout(this.store.get(run.id)!, stepId);
     this.watchRemoteStep(run.id, stepId, agent.id);
-    if (previous && step.archiveAgents !== false) await this.archiveStepAgent(previous.agentId);
+    if (step.archiveAgents !== false) {
+      if (previous && !previous.host) await this.archiveStepAgent(previous.agentId);
+      for (const earlier of this.earlierRemoteAgents(run, stepId, attemptNo)) await this.stopRemoteAgent(earlier.agentId, { host: earlier.host, runId: run.id }, true);
+    }
     return { agentId: agent.id, attempt: started.attempt.n, target };
   }
 
@@ -6752,69 +6772,182 @@ export class Runtime {
     return state?.status === "running" && attempt?.agentId === agentId && attempt.host ? { ...attempt, host: attempt.host } : null;
   }
 
-  /** Ends a running remote attempt that its host can no longer finish. `failed`, not `lost`: a lost attempt uses no retry, and a host that stays down would be tried forever. */
+  /**
+   * Ends a running remote attempt that its host can no longer finish, and has its agent stopped: another attempt may follow in the same
+   * checkout. `failed`, not `lost`: a lost attempt uses no retry, and a host that stays down would be tried forever.
+   */
   private async failRemoteStep(runId: string, stepId: string, agentId: string, summary: string): Promise<void> {
+    // The plugin stops: the agent may be fine, and the next start of the plugin finds out.
+    if (this.disposed) return;
+    const host = this.remoteAttempt(runId, stepId, agentId)?.host;
     await this.store.mutate(runId, (current) => {
       const last = current.steps[stepId]?.attempts.at(-1);
       if (current.steps[stepId]?.status === "running" && last?.agentId === agentId) last.report = { outcome: "failure", summary, outputs: {} };
     });
+    if (host) await this.stopRemoteAgent(agentId, { host, runId }, false);
     await this.onStepTurnEnded(runId, agentId, "failed");
   }
 
-  /** Interrupts or archives an agent on another host. A failure is logged and noted in the run: the agent may still be working there. */
-  private async stopRemoteAgent(agentId: string, { host, runId }: { host: StepHost; runId: string }, how: "reload" | "archive"): Promise<void> {
-    try {
-      const agent = (await this.hosts.api(host)).agents.ref(agentId);
-      const current = await agent.refresh();
-      if (!current || current.agent.archivedAt) return;
-      if (how === "archive") await agent.archive();
-      else if (current.agent.status === "running") await agent.reload();
-    } catch (error) {
-      if (this.disposed) return;
-      const what = `could not ${how === "archive" ? "archive" : "stop"} agent ${agentId} on host "${host.serverId}", which may still be running: ${errorText(error)}`;
-      console.error(`[playbooks] ${what}`);
-      if (this.store.get(runId)) await this.store.mutate(runId, (current) => engine.noteEvent(current, "remote_agent_left", null, what, nowIso())).catch(() => undefined);
-    }
+  /**
+   * Has an agent on another host stop its turn, or be archived. Returns once that is written in the run, so a restart does not forget
+   * it; the host is asked beside the run, which must not wait for it.
+   */
+  private async stopRemoteAgent(agentId: string, { host, runId }: { host: StepHost; runId: string }, archive: boolean): Promise<void> {
+    if (isUnstartedAttempt(agentId) || this.archivedRemote.has(agentId) || !this.store.get(runId)) return;
+    await this.store.mutate(runId, (run) => void (run.remoteStops = [...(run.remoteStops ?? []).filter((stop) => stop.agentId !== agentId), { agentId, host, archive }]))
+      .catch((error: unknown) => console.error(`[playbooks] could not save that agent ${agentId} must stop:`, errorText(error)));
+    void this.finishRemoteStop(runId, { agentId, host, archive }).catch((error: unknown) => console.error(`[playbooks] could not record the stop of agent ${agentId}:`, errorText(error)));
   }
 
-  /** Waits for a remote step agent's turn: this daemon gets no hook for it. One wait per agent. */
-  private watchRemoteStep(runId: string, stepId: string, agentId: string): void {
+  /** Asks the host, then clears the run's reminder to do so. A failure is noted in the run: the agent may still be working there. */
+  private async finishRemoteStop(runId: string, { agentId, host, archive }: NonNullable<Run["remoteStops"]>[number]): Promise<void> {
+    let problem: string | null = null;
+    try {
+      await this.haltRemoteAgent(host, agentId, archive);
+    } catch (error) {
+      // The reminder stays for the next start of the plugin.
+      if (this.disposed) return;
+      problem = `could not ${archive ? "archive" : "stop"} agent ${agentId} on host "${host.serverId}", which may still be running: ${errorText(error)}`;
+      console.error(`[playbooks] ${problem}`);
+    }
+    if (!this.store.get(runId)) return;
+    await this.store.mutate(runId, (run) => {
+      const left = (run.remoteStops ?? []).filter((stop) => stop.agentId !== agentId || stop.archive !== archive);
+      if (left.length > 0) run.remoteStops = left;
+      else delete run.remoteStops;
+      if (problem) engine.noteEvent(run, "remote_agent_left", null, problem, nowIso());
+    });
+  }
+
+  /** Agents on other hosts known to be archived: nothing is asked of them again. */
+  private readonly archivedRemote = new Set<string>();
+
+  /** Interrupts or archives an agent on its host; returns once the host confirmed. */
+  private async haltRemoteAgent(host: StepHost, agentId: string, archive: boolean): Promise<void> {
+    await this.hosts.repeatable(host, async (api) => {
+      const agent = api.agents.ref(agentId);
+      const current = await agent.refresh();
+      if (current && !current.agent.archivedAt) {
+        if (archive) await agent.archive();
+        // An agent that is still starting takes its prompt as soon as it is up.
+        else if (current.agent.status === "running" || current.agent.status === "initializing") await agent.reload();
+        else return;
+        if (!archive) return;
+      }
+      this.archivedRemote.add(agentId);
+    });
+  }
+
+  /** The agents on other hosts that worked on earlier attempts of a step. */
+  private earlierRemoteAgents(run: Run, stepId: string, attemptNo: number): Array<{ agentId: string; host: StepHost }> {
+    return (run.steps[stepId]?.attempts ?? []).filter((attempt) => attempt.n < attemptNo).flatMap(({ host, agentId, agents }) => (host
+      ? [...new Set([agentId, ...agents.map((agent) => agent.agentId)])].filter((id) => !isAgentlessAttempt(id) && !this.archivedRemote.has(id)).map((id) => ({ agentId: id, host }))
+      : []));
+  }
+
+  /** Before another agent works in the same checkout: the ones before it stop, or the run says that one may still be working. */
+  private async quietRemoteAgents(runId: string, stepId: string, agents: Array<{ agentId: string; host: StepHost }>): Promise<void> {
+    await Promise.all(agents.map(async ({ agentId, host }) => {
+      try {
+        await withinDeadline(this.haltRemoteAgent(host, agentId, false), REMOTE_STOP_MS, host.serverId, "stop the agent before this one");
+      } catch (error) {
+        if (this.disposed) return;
+        await this.store.mutate(runId, (current) => engine.noteEvent(current, "remote_agent_left", stepId, `agent ${agentId}, which worked on this step before, may still be running on host "${host.serverId}": ${errorText(error)}`, nowIso()));
+      }
+    }));
+  }
+
+  /** Steps (`runId/stepId`) with a timer that ends the pause of `remoteStartPaused`. */
+  private readonly remoteStartPauses = new Set<string>();
+
+  /**
+   * Whether the plugin waits before it starts a step again whose host did not take it: a host that is briefly down would use up the
+   * step's retries at once. A manager's own start_step does not wait.
+   */
+  private remoteStartPaused(run: Run, stepId: string): boolean {
+    const attempts = run.steps[stepId]?.attempts ?? [];
+    const row = attempts.length - 1 - attempts.findLastIndex((attempt) => !isUnstartedAttempt(attempt.agentId));
+    const ended = Date.parse(attempts.at(-1)?.endedAt ?? "");
+    if (row === 0 || Number.isNaN(ended)) return false;
+    const pauses = this.options.remoteStartPausesMs ?? REMOTE_START_PAUSES_MS;
+    const left = ended + pauses[Math.min(row, pauses.length) - 1]! - Date.now();
+    if (left <= 0) return false;
+    const key = `${run.id}/${stepId}`;
+    if (this.remoteStartPauses.has(key)) return true;
+    this.remoteStartPauses.add(key);
+    const timer = setTimeout(() => {
+      this.remoteStartPauses.delete(key);
+      if (!this.disposed) void this.tick().catch((error) => console.error("[playbooks] tick after a host's pause failed:", errorText(error)));
+    }, left);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    return true;
+  }
+
+  private remotePause(ms = this.options.remoteRetryMs ?? REMOTE_RETRY_MS): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      (timer as unknown as { unref?: () => void }).unref?.();
+    });
+  }
+
+  /** Waits for a remote step agent's turn: this daemon gets no hook for it. One wait per agent. `armTimeout`: the step's timeout starts once the agent is seen working. */
+  private watchRemoteStep(runId: string, stepId: string, agentId: string, options: { armTimeout?: boolean; tries?: number } = {}): void {
     if (this.remoteWatches.has(agentId)) return;
     this.remoteWatches.add(agentId);
     let ended = false;
     void this.watchRemoteSubagents(runId, stepId, agentId, () => ended).catch((error: unknown) => console.error(`[playbooks] stopped looking for requests of the subagents of ${agentId}:`, errorText(error)));
-    void this.followRemoteStep(runId, stepId, agentId)
+    void this.followRemoteStep(runId, stepId, agentId, options.armTimeout ?? false)
       // Released first: recording the end may send the agent a new turn, which is waited for afresh.
       .finally(() => {
         ended = true;
         this.remoteWatches.delete(agentId);
       })
       .then((end) => end?.())
-      .catch((error: unknown) => console.error(`[playbooks] could not follow step "${stepId}" of ${runId} on its host:`, errorText(error)));
+      .catch((error: unknown) => this.watchRemoteStepAgain(runId, stepId, agentId, (options.tries ?? 0) + 1, error));
+  }
+
+  /** The end of a turn could not be recorded (the disk is full, say): it is read and recorded again, so the step does not stay running for ever. */
+  private async watchRemoteStepAgain(runId: string, stepId: string, agentId: string, tries: number, error: unknown): Promise<void> {
+    if (!this.remoteAttempt(runId, stepId, agentId)) return;
+    console.error(`[playbooks] could not record the turn of step "${stepId}" of ${runId} on its host (try ${tries}):`, errorText(error));
+    await this.remotePause((this.options.remoteRetryMs ?? REMOTE_RETRY_MS) * 2 ** (tries - 1));
+    if (tries < REMOTE_RECORD_TRIES) return this.watchRemoteStep(runId, stepId, agentId, { tries });
+    await this.failRemoteStep(runId, stepId, agentId, `the plugin could not record the result of agent ${agentId}: ${errorText(error)}`)
+      .catch((last: unknown) => console.error(`[playbooks] gave up on step "${stepId}" of ${runId}:`, errorText(last)));
   }
 
   /** Resolves once the turn ended (or its host is given up) with what is left to do, or null when the step moved on meanwhile. */
-  private async followRemoteStep(runId: string, stepId: string, agentId: string): Promise<(() => Promise<void>) | null> {
+  private async followRemoteStep(runId: string, stepId: string, agentId: string, armTimeout: boolean): Promise<(() => Promise<void>) | null> {
     let failures = 0;
-    const pause = () => new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, this.options.remoteRetryMs ?? REMOTE_RETRY_MS);
-      (timer as unknown as { unref?: () => void }).unref?.();
-    });
+    let reached = Date.now();
+    const working = () => {
+      if (!armTimeout) return;
+      armTimeout = false;
+      this.armTimeout(this.store.get(runId)!, stepId);
+    };
     for (;;) {
       const attempt = this.remoteAttempt(runId, stepId, agentId);
       if (!attempt) return null;
       const { host } = attempt;
       let turn: RemoteTurn;
       const sent = this.remoteSends.get(agentId)?.count;
+      const began = Date.now();
       try {
-        turn = await this.readRemoteTurn(host, agentId);
+        turn = await this.readRemoteTurn(host, agentId, () => {
+          reached = Date.now();
+          if (this.remoteAttempt(runId, stepId, agentId)) working();
+        });
         failures = 0;
+        reached = Date.now();
       } catch (error) {
         if (!this.remoteAttempt(runId, stepId, agentId)) return null;
         // An agent that waits for a human's decision does no work that could be lost: its gate stays open until the host is back.
-        if (!this.waitsOnPermissionGate(runId, agentId)) failures += 1;
-        if (failures < REMOTE_READ_FAILURES) {
-          await pause();
+        if (this.waitsOnPermissionGate(runId, agentId)) reached = Date.now();
+        else failures += 1;
+        // The count too: after the machine slept, the first read fails long after the last good one.
+        if (failures < REMOTE_READ_FAILURES || Date.now() - reached < (this.options.remoteGiveUpMs ?? REMOTE_GIVE_UP_MS)) {
+          if (failures > 0 && failures % REMOTE_RENEW_FAILURES === 0 && lostConnection(error)) this.hosts.renew(host);
+          await this.remotePause();
           continue;
         }
         return this.recordRemoteEnd(agentId, async () => {
@@ -6828,7 +6961,7 @@ export class Runtime {
         const sends = this.remoteSends.get(agentId);
         // The agent was sent a prompt while this turn was read: another turn follows, whose result counts.
         if (sends && (sends.open > 0 || sends.count !== sent)) {
-          await pause();
+          await this.remotePause();
           continue;
         }
         return this.recordRemoteEnd(agentId, async () => {
@@ -6836,12 +6969,16 @@ export class Runtime {
           await this.onRemoteTurnEnded(runId, stepId, agentId, turnEnd, text);
         });
       }
+      working();
       if (turn.kind === "permission") {
         for (const request of turn.requests) {
           if (request.kind === "tool") await this.onPermissionRequested({ id: agentId, parentAgentId: null }, request);
           else await this.noteRemoteQuestion(runId, stepId, agentId, host, request);
         }
-        await pause();
+        await this.remotePause();
+      } else if (Date.now() - began < (this.options.remoteRetryMs ?? REMOTE_RETRY_MS)) {
+        // A host that says "still running" at once, instead of waiting, is not asked in a tight loop.
+        await this.remotePause();
       }
     }
   }
@@ -6871,10 +7008,12 @@ export class Runtime {
     }
   }
 
-  private async readRemoteTurn(host: StepHost, agentId: string): Promise<RemoteTurn> {
+  /** `working` is called when the host says that the agent works, before the wait for its end. */
+  private async readRemoteTurn(host: StepHost, agentId: string, working: () => void): Promise<RemoteTurn> {
     const agent = (await this.hosts.api(host)).agents.ref(agentId);
     const snapshot = await agent.refresh();
     if (!snapshot || snapshot.agent.archivedAt) return { kind: "ended", turnEnd: "lost", text: null };
+    if (snapshot.agent.status === "running" || snapshot.agent.status === "initializing") working();
     const { status } = await agent.waitForFinish(REMOTE_WAIT_MS);
     if (status === "timeout") return { kind: "running" };
     if (status === "permission") return { kind: "permission", requests: ((await agent.refresh())?.agent.pendingPermissions ?? []) as PermissionRequestLike[] };
@@ -7903,6 +8042,7 @@ export class Runtime {
       if (live?.status !== state.status || last?.n !== attempt.n || last.agentId !== attempt.agentId) return this.nudgeStepNow(runId, stepId, message, byHuman, model, claim);
     }
     if (model) return this.moveStep(runId, stepId, message, await this.checkModelOn(attempt.host, model), attempt);
+    const reopened = state.status === "reported" ? structuredClone(attempt) : null;
     if (state.status === "reported") {
       // The agent works again: its next turn end reports again (after a timeout, its report replaces the timeout failure).
       await this.store.mutate(runId, (current) => {
@@ -7921,8 +8061,15 @@ export class Runtime {
     if (attempt.host) {
       try {
         await this.sendRemote(attempt.agentId, () => api.agents.ref(attempt.agentId).send(`${message}\n\n${REMOTE_RESULT_RULE}`, { activeTurnBehavior: "steer" }));
+      } catch (error) {
+        // The message surely never left: the step is what it was.
+        if (reopened && neverSent(error)) {
+          await this.store.mutate(runId, (current) => engine.closeAttemptAgain(current, stepId, reopened, "the message could not be sent", nowIso()));
+          this.clearTimeout(attempt.agentId);
+        }
+        throw new UserError(hostFailure(attempt.host, "did not take the message", error));
       } finally {
-        // Also when it could not be sent: the message may have arrived, and a step opened again is waited for either way.
+        // Also after an error that does not tell whether the message arrived. Ends by itself when the step does not run.
         this.watchRemoteStep(runId, stepId, attempt.agentId);
       }
       return;
@@ -7963,9 +8110,23 @@ export class Runtime {
     const prompt = [attempt.prompt, handover, message.trim() ? `Message from the Playbook Manager:\n${message.trim()}` : "", host ? REMOTE_RESULT_RULE : ""].filter(Boolean).join("\n\n");
     engine.requireReview(this.store.get(runId)!, stepId, nowIso(), true);
     this.guardDispatch(runId, stepId, agent.id, attempt.n);
+    if (host) {
+      await this.quietRemoteAgents(runId, stepId, [{ agentId: oldAgent, host }]);
+      await this.archiveStepAgent(oldAgent);
+      try {
+        await agent.send(withPreamble(prompt, this.store.get(runId)!));
+      } catch (error) {
+        const why = hostFailure(host, "did not take the step's prompt", error);
+        if (neverSent(error)) await this.failRemoteStep(runId, stepId, agent.id, why);
+        throw new UserError(`step "${stepId}" attempt ${attempt.n}, moved to ${config.provider}: ${why}`);
+      } finally {
+        this.armTimeout(this.store.get(runId)!, stepId);
+        this.watchRemoteStep(runId, stepId, agent.id);
+      }
+      return { agentId: agent.id, target: config.provider ?? "" };
+    }
     await agent.send(withPreamble(prompt, this.store.get(runId)!));
     this.armTimeout(this.store.get(runId)!, stepId);
-    if (host) this.watchRemoteStep(runId, stepId, agent.id);
     if (oldAgent !== agent.id) await this.archiveStepAgent(oldAgent);
     return { agentId: agent.id, target: config.provider ?? "" };
   }
@@ -9298,7 +9459,7 @@ export class Runtime {
     });
     if (!timedOut) return;
     await this.onStepTurnEnded(runId, agentId, "timeout");
-    if (attempt.host) return this.stopRemoteAgent(agentId, { host: attempt.host, runId }, "reload");
+    if (attempt.host) return this.stopRemoteAgent(agentId, { host: attempt.host, runId }, false);
     await this.api().agents.ref(agentId).reload().catch(() => undefined);
   }
 
