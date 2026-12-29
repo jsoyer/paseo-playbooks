@@ -1096,7 +1096,8 @@ export class Runtime {
     });
     // A step that shared a checkout with a waiting one ended (only runs with a hosted step ever wait).
     store.onChange((before, after) => {
-      if (this.checkoutWaits.size === 0) return;
+      if (this.checkoutWaits.size === 0 && this.remoteBusy.size === 0) return;
+      if (!isActive(after)) for (const waits of [this.checkoutWaits, this.remoteBusy]) for (const key of [...waits.keys()]) if (key.startsWith(`${after.id}/`)) waits.delete(key);
       for (const [id, state] of Object.entries(before.steps)) if (state.status === "running" && after.steps[id]?.status !== "running") this.retryCheckoutWaits(`${after.id}/${id}`);
     });
     // Script steps with `wake_on` (script-wake.ts logic below): an internal listener, not an agent subscription.
@@ -1647,7 +1648,9 @@ export class Runtime {
   private async onHostedPermission(owner: { run: Run; stepId: string; who: string; agentId?: string }, agent: { id: string; parentAgentId: string | null }, request: RemoteRequest): Promise<boolean> {
     const { run, stepId } = owner;
     const decider = run.gates.find((gate) => gate.remoteDecider && (gate.deciderAgentId === agent.id || gate.deciderAgentId === agent.parentAgentId));
-    const attempt = owner.who.includes("step agent of ") ? run.steps[stepId]?.attempts.at(-1) : undefined;
+    // The manager, and the agents of a gate, sit on a step too but run here.
+    const beside = [run.managerAgentId, ...run.gates.flatMap((gate) => [gate.deciderAgentId, gate.chatAgentId])];
+    const attempt = owner.agentId !== undefined && !beside.includes(owner.agentId) ? run.steps[stepId]?.attempts.at(-1) : undefined;
     const host = attempt?.host ?? decider?.remoteDecider?.host;
     if (!host) return false;
     // Its own request leaves the gate to a human: whoever follows it sees that.
@@ -6389,7 +6392,7 @@ export class Runtime {
         else failed.push({ stepId, error: errorText(error) });
       }
     }
-    await Promise.all(elsewhere);
+    if (elsewhere.length > 0) await Promise.all(elsewhere);
     return { started, failed };
   }
 
@@ -7247,7 +7250,6 @@ export class Runtime {
       this.withdrawnStops.delete(id);
       if (!this.remoteSends.get(id)?.open) this.remoteSends.delete(id);
     }
-    for (const key of [...this.remoteBusy.keys()]) if (key.startsWith(`${run.id}/`)) this.remoteBusy.delete(key);
     this.remotePermissions.forget(run.id, agents);
   }
 

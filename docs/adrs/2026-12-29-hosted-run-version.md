@@ -35,4 +35,6 @@ While the older version runs:
   is refused with a `host`, and `refresh_scripts` needs a worktree. For the same reason a host that only a role names, with every step
   local, does not change the version: such a run may have a worktree. Should a hosted run have lost its copies all the same,
   its next script step fails and says to refresh them; it does not run the script of the workspace instead.
+- A run whose gate decider gets its host only from its role keeps `version: 1` until that decider is started there. An older version that
+  reads it before then starts the decider on its own daemon.
 - Nobody watches the remote agent. Its result is read when the new version is back.

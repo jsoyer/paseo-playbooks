@@ -72,6 +72,21 @@ describe("a step hosted on the plugin's own daemon and a local editing step", ()
     expect(local.agents.get("m")!.sent.join("\n")).not.toMatch(/could not start|cannot run together|start_step/);
   });
 
+  it("are not waited for any more once their run ended", async () => {
+    const { runtime, store } = await start(parallel(role("implementer", HERE_BY_ID), role("implementer", LOCAL)), { autoStart: true });
+    const kept = runtime as unknown as { checkoutWaits: Map<string, string>; remoteBusy: Map<string, { agents: Set<string>; until: number }> };
+    await tick(runtime);
+    await vi.waitFor(() => expect([...kept.checkoutWaits]).toEqual([["run_x/side", "run_x/work"]]));
+    // Of a run that goes on, and of the ended one, whose blocker is another run's.
+    kept.checkoutWaits.set("run_x/side", "run_y/work").set("run_z/side", "run_y/work");
+    kept.remoteBusy.set("run_x/side", { agents: new Set(["a"]), until: 0 }).set("run_z/side", { agents: new Set(["a"]), until: 0 });
+    // A stop its host did not confirm keeps the rest of what is known of the run.
+    await store.mutate("run_x", (run) => void (run.remoteStops = [{ agentId: "a", host: { serverId: "srv_gone", cwd: "/x" }, archive: true, since: new Date().toISOString() }]));
+    await runtime.cancelRun("run_x", "stop", null);
+    expect([...kept.checkoutWaits.keys()]).toEqual(["run_z/side"]);
+    expect([...kept.remoteBusy.keys()]).toEqual(["run_z/side"]);
+  });
+
   it("start one after the other in a run with no manager, which goes on", async () => {
     const { store, runtime, local, remote } = await start(parallel(role("implementer", HERE_BY_ID), role("implementer", LOCAL), "manager: { mode: none }"));
     await tick(runtime);
