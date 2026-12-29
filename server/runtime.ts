@@ -167,6 +167,9 @@ const REMOTE_WAIT_MIN_MS = 60_000;
 /** One target of a step, resolved. */
 type StepTarget = { target: AgentTarget; provider: string; model: string | undefined; explicitMode: boolean };
 type RemoteStop = NonNullable<Run["remoteStops"]>[number];
+
+/** Names a gate's decider: by its id, and by its host too when it has one, which may use an id of this daemon. */
+const deciderKey = ({ deciderAgentId, remoteDecider }: Gate) => (remoteDecider ? `${remoteDecider.host.serverId}/${deciderAgentId}` : deciderAgentId ?? "");
 /** An agent that worked on a step before. `idle`: its last turn is known to have ended. */
 interface EarlierAgent { agentId: string; host: StepHost; idle?: boolean }
 
@@ -1023,8 +1026,8 @@ export class Runtime {
       finish: async (runId, gateId, agentId) => {
         const run = this.store.get(runId);
         const gate = run?.gates.find((candidate) => candidate.id === gateId);
-        if (!run || !gate?.remoteDecider || this.stoppedDeciders.has(agentId) || engine.stepDef(run, gate.stepId).archiveAgents === false) return;
-        this.stoppedDeciders.add(agentId);
+        if (!run || !gate?.remoteDecider || this.stoppedDeciders.has(deciderKey(gate)) || engine.stepDef(run, gate.stepId).archiveAgents === false) return;
+        this.stoppedDeciders.add(deciderKey(gate));
         await this.stopRemoteAgent(agentId, { host: gate.remoteDecider.host, runId }, true);
       },
       reminder: (runId, gateId, problem) => {
@@ -1573,7 +1576,8 @@ export class Runtime {
   private async permissionOwner(agent: { id: string; parentAgentId: string | null }): Promise<{ run: Run; stepId: string; who: string; /** The agent of the run: the one that asks, or the parent it was found by. */ agentId: string } | null> {
     let current: { id: string; parentAgentId: string | null } | null = agent;
     for (let depth = 0; current && depth < 10; depth++) {
-      const own = this.ownedPlace(current.id);
+      // The one that asks is on this daemon; the one that started it may be on another host.
+      const own = this.ownedPlace(current.id, false) ?? (this.remoteOf(current.id) && (depth > 0 || (await this.isHostedHere(current.id))) ? this.ownedPlace(current.id) : null);
       if (own) return { ...own, agentId: current.id, who: depth === 0 ? own.who : `a subagent of the ${own.who}` };
       if (!current.parentAgentId) return null;
       const parent: string = current.parentAgentId;
@@ -1583,15 +1587,15 @@ export class Runtime {
     return null;
   }
 
-  /** The active run that owns this agent directly (manager, step, gate decider or gate chat), and the step it sits on. */
-  private ownedPlace(agentId: string): { run: Run; stepId: string; who: string } | null {
-    const step = this.stepRunOf(agentId);
+  /** The active run that owns this agent directly (manager, step, gate decider or gate chat), and the step it sits on. `hosted`: as for `stepRunOf`. */
+  private ownedPlace(agentId: string, hosted = true): { run: Run; stepId: string; who: string } | null {
+    const step = this.stepRunOf(agentId, hosted);
     if (step && isActive(step.run)) return { run: step.run, stepId: step.stepId, who: `step agent of "${step.stepId}"` };
     const manager = this.activeRunOfManager(agentId);
     if (manager) return { run: manager, stepId: "manager", who: "Playbook Manager" };
     for (const run of this.store.list()) {
       if (!isActive(run)) continue;
-      const gate = run.gates.find((candidate) => candidate.deciderAgentId === agentId || candidate.chatAgentId === agentId);
+      const gate = run.gates.find((candidate) => (candidate.deciderAgentId === agentId && (hosted || !candidate.remoteDecider)) || candidate.chatAgentId === agentId);
       if (gate) return { run, stepId: gate.stepId, who: `gate agent of "${gate.stepId}"` };
     }
     return null;
@@ -2382,8 +2386,13 @@ export class Runtime {
     return run;
   }
 
-  private stepRunOf(agentId: string): { run: Run; stepId: string } | null {
+  /** The step an agent works for. An agent on another host can have the id of one here: the one here comes first, and with `hosted: false` it is the only one that counts. */
+  private stepRunOf(agentId: string, hosted = true): { run: Run; stepId: string } | null {
     for (const run of this.store.list()) {
+      const found = engine.findAttemptByAgent(run, agentId, false);
+      if (found) return { run, stepId: found.stepId };
+    }
+    for (const run of hosted ? this.store.hostedRuns() : []) {
       const found = engine.findAttemptByAgent(run, agentId);
       if (found) return { run, stepId: found.stepId };
     }
@@ -2585,7 +2594,7 @@ export class Runtime {
         });
         continue;
       }
-      const remote = this.remoteOf(agentId);
+      const remote = this.remoteOf(agentId, runId);
       if (remote) {
         if (!(await this.stopRemoteAgent(agentId, remote, false))) failed = true;
         continue;
@@ -2602,15 +2611,15 @@ export class Runtime {
       });
     }
     for (const agentId of effects.archiveAgents) {
-      await this.archiveStepAgent(agentId, () => { failed = true; });
+      await this.archiveStepAgent(agentId, runId, () => { failed = true; });
     }
     if (cleanup && failed) throw new Error("Agent cleanup pending recovery");
   }
 
-  /** Archives a step agent the run no longer needs, which ends its session; already archived is fine. */
-  private async archiveStepAgent(agentId: string, onFailure?: () => void): Promise<void> {
+  /** Archives a step agent the run no longer needs, which ends its session; already archived is fine. `runId`: that run's agent, which may be on another host; without it, one of this daemon. */
+  private async archiveStepAgent(agentId: string, runId?: string, onFailure?: () => void): Promise<void> {
     if (isUnstartedAttempt(agentId)) return;
-    const remote = this.remoteOf(agentId);
+    const remote = runId === undefined ? null : this.remoteOf(agentId, runId);
     if (remote) {
       if (!(await this.stopRemoteAgent(agentId, remote, true))) onFailure?.();
       return;
@@ -2628,9 +2637,13 @@ export class Runtime {
 
   // ---------------------------------------------------------------- gate deciders
 
-  /** The pending or closed gate whose role decider is this agent. */
-  private deciderOf(agentId: string): { run: Run; gate: Gate } | null {
+  /** The pending or closed gate whose role decider is this agent. `hosted`: as for `stepRunOf`. */
+  private deciderOf(agentId: string, hosted = true): { run: Run; gate: Gate } | null {
     for (const run of this.store.list()) {
+      const gate = run.gates.find((candidate) => candidate.deciderAgentId === agentId && !candidate.remoteDecider);
+      if (gate) return { run, gate };
+    }
+    for (const run of hosted ? this.store.hostedRuns() : []) {
       const gate = run.gates.find((candidate) => candidate.deciderAgentId === agentId);
       if (gate) return { run, gate };
     }
@@ -2643,9 +2656,9 @@ export class Runtime {
       for (const gate of run.gates) {
         const agentId = gate.deciderAgentId;
         // Its own decision is stopped when its turn ends, not during the tool call.
-        if (!agentId || gate.status === "pending" || gate.decidedVia === "role" || this.stoppedDeciders.has(agentId)) continue;
-        this.stoppedDeciders.add(agentId);
-        await this.archiveStepAgent(agentId);
+        if (!agentId || gate.status === "pending" || gate.decidedVia === "role" || this.stoppedDeciders.has(deciderKey(gate))) continue;
+        this.stoppedDeciders.add(deciderKey(gate));
+        await this.archiveStepAgent(agentId, gate.remoteDecider ? run.id : undefined);
       }
       if (!isActive(run) || isPaused(run) || isPipeline(run)) continue;
       for (const gate of run.gates) {
@@ -6696,7 +6709,7 @@ export class Runtime {
           });
           if (replaced) {
             agent = fresh;
-            if (step.archiveAgents !== false) await this.archiveStepAgent(oldId);
+            if (step.archiveAgents !== false) await this.archiveStepAgent(oldId, run.id);
             await send(fresh, null, null).catch(async (error: unknown) => {
               await this.onStepTurnEnded(run.id, fresh.id, "lost");
               throw error;
@@ -6710,7 +6723,7 @@ export class Runtime {
       await send(agent, null, null);
     }
     this.armTimeout(this.store.get(run.id)!, stepId);
-    if (!reused && previous && step.archiveAgents !== false) await this.archiveStepAgent(previous.agentId);
+    if (!reused && previous && step.archiveAgents !== false) await this.archiveStepAgent(previous.agentId, run.id);
     return { agentId: agent.id, attempt: started.attempt.n, target: config.provider, ...(skips.length > 0 ? { skipped: skips } : {}) };
   }
 
@@ -7066,11 +7079,15 @@ export class Runtime {
     return fresh;
   }
 
-  /** The host and run of a step agent that runs on another host; null for an agent of this daemon. */
-  private remoteOf(agentId: string): { host: StepHost; runId: string } | null {
+  /**
+   * The host and run of an agent that runs on another host; null for an agent of this daemon. Without `runId`, it only says that such an
+   * agent has this id: one of this daemon may have it too.
+   */
+  private remoteOf(agentId: string, runId?: string): { host: StepHost; runId: string } | null {
     const known = this.remoteAgents.get(agentId);
-    if (known) return known;
+    if (known && (runId === undefined || known.runId === runId)) return known;
     for (const run of this.store.hostedRuns()) {
+      if (runId !== undefined && run.id !== runId) continue;
       for (const state of Object.values(run.steps)) {
         for (const attempt of state.attempts) {
           if (attempt.host && (attempt.agentId === agentId || attempt.agents.some((agent) => agent.agentId === agentId))) return { host: attempt.host, runId: run.id };
@@ -7080,6 +7097,14 @@ export class Runtime {
       if (gate) return { host: gate.remoteDecider!.host, runId: run.id };
     }
     return null;
+  }
+
+  /** Whether an agent of this daemon is one of a step whose `host` names this very daemon, and not only one with the same id as an agent elsewhere. */
+  private async isHostedHere(agentId: string): Promise<boolean> {
+    const remote = this.remoteOf(agentId);
+    if (!remote) return false;
+    // This daemon's own id could not be read: what a run has here under this id comes first.
+    return this.hosts.isOwnDaemon(remote.host.serverId).catch(() => this.runsOfManager(agentId).length === 0 && !this.stepRunOf(agentId, false) && !this.deciderOf(agentId, false));
   }
 
   /** The running attempt of this remote agent, or null once the step moved on. */
@@ -7161,7 +7186,7 @@ export class Runtime {
     return [
       ...attempts.map(({ agentId, host }) => this.planRemoteStop(run, agentId, host, effects.archiveAgents.includes(agentId))),
       ...attempts.flatMap(({ agentId, agents, host }) => agents.filter((agent) => agent.agentId !== agentId).map((agent) => this.planRemoteStop(run, agent.agentId, host, true))),
-      ...run.gates.flatMap((gate) => (gate.remoteDecider && gate.deciderAgentId && gate.status !== "pending" && openGates.has(gate.id) && !this.stoppedDeciders.has(gate.deciderAgentId)
+      ...run.gates.flatMap((gate) => (gate.remoteDecider && gate.deciderAgentId && gate.status !== "pending" && openGates.has(gate.id) && !this.stoppedDeciders.has(deciderKey(gate))
         ? [this.planRemoteStop(run, gate.deciderAgentId, gate.remoteDecider.host, true)] : [])),
     ].filter((stop) => stop !== null);
   }
@@ -9836,18 +9861,18 @@ export class Runtime {
   /** Lifecycle hook: any agent's turn ended. */
   async onTurnEnded(agentId: string, outcome: "completed" | "failed" | "canceled", parentAgentId: string | null = null, providerError = ""): Promise<void> {
     // Its host is this daemon: whoever waits for it there reads its result, and records its tokens.
-    if (this.remoteOf(agentId)) return;
+    if (this.remoteOf(agentId) && (await this.isHostedHere(agentId))) return;
     const safetyDiagnostic = isProviderSafetyDiagnostic(providerError);
-    const initialStep = this.stepRunOf(agentId);
+    const initialStep = this.stepRunOf(agentId, false);
     const initialAttempt = initialStep?.run.steps[initialStep.stepId]?.attempts.at(-1)?.n;
     // First, while the agent is idle: what follows may send it a new turn.
     const reloaded = await this.sessions.reloadIfStale(this.api(), agentId, { known: this.isRunAgent(agentId) });
     if (reloaded && initialStep) this.stepPromptBaselines.get(initialStep.run.id)?.delete(initialStep.stepId);
     await this.recordUsage(agentId);
     if (await this.onProjectPlaybooksManagerTurnEnded(agentId, parentAgentId, outcome).catch((error) => (console.error("[playbooks] ProjectPlaybooksManager turn handling failed:", errorText(error)), false))) return;
-    const decider = this.deciderOf(agentId);
+    const decider = this.deciderOf(agentId, false);
     if (decider) return this.onDeciderTurnEnded(decider.run.id, decider.gate.id, agentId, outcome);
-    const step = this.stepRunOf(agentId);
+    const step = this.stepRunOf(agentId, false);
     if (step && (!engine.stepDef(step.run, step.stepId).reuseAgentOnReentry
       || (initialStep?.run.id === step.run.id && initialStep.stepId === step.stepId && initialAttempt === step.run.steps[step.stepId]!.attempts.at(-1)?.n))) {
       await this.onStepTurnEnded(step.run.id, agentId, outcome, true, safetyDiagnostic);
@@ -9917,12 +9942,12 @@ export class Runtime {
       const managed = this.runsOfManager(agentId);
       const active = managed.filter(isActive);
       // A shared turn has one provider reading. Leave it unattributed instead of billing a random run.
-      const run = this.deciderOf(agentId)?.run ?? this.stepRunOf(agentId)?.run ?? (active.length > 1 ? undefined : active[0] ?? managed[0]);
+      const run = this.deciderOf(agentId, false)?.run ?? this.stepRunOf(agentId, false)?.run ?? (active.length > 1 ? undefined : active[0] ?? managed[0]);
       const agent = (await this.api().agents.ref(agentId).refresh())?.agent;
       const reading = agent?.lastUsage;
       if (!agent || !reading) return;
-      const decider = this.deciderOf(agentId);
-      const found = run ? engine.findAttemptByAgent(run, agentId) : null;
+      const decider = this.deciderOf(agentId, false);
+      const found = run ? engine.findAttemptByAgent(run, agentId, false) : null;
       const stepRole = found ? run!.playbook.steps.find((step) => step.id === found.stepId)?.role ?? null : null;
       const kind = decider ? "decider" : found ? "step" : run?.managerAgentId === agentId ? "manager" : agent.labels?.[PROJECT_PLAYBOOKS_MANAGER_LABEL] !== undefined ? "project_manager" : "other";
       const delta = await this.usageLedger.record(
@@ -9953,12 +9978,12 @@ export class Runtime {
       void this.usageLog.append(row);
       if (!run) return;
       await this.store.mutate(run.id, (current) => {
-        const gate = current.gates.find((candidate) => candidate.deciderAgentId === agentId);
+        const gate = current.gates.find((candidate) => candidate.deciderAgentId === agentId && !candidate.remoteDecider);
         if (gate) {
           gate.usage = addUsage(gate.usage, delta);
           return;
         }
-        const attemptOf = engine.findAttemptByAgent(current, agentId);
+        const attemptOf = engine.findAttemptByAgent(current, agentId, false);
         if (attemptOf) {
           const attempt = current.steps[attemptOf.stepId]!.attempts.at(-1)!;
           attempt.usage = addUsage(attempt.usage, delta);
@@ -9990,7 +10015,7 @@ export class Runtime {
         ts: nowIso(),
         agentId,
         host: host.serverId,
-        turnSeq: await this.usageLedger.turnsOf(agentId),
+        turnSeq: await this.usageLedger.turnsOf(agentId, host.serverId),
         runId,
         playbook: run.playbook.id,
         step: stepId,
@@ -10018,8 +10043,8 @@ export class Runtime {
     await this.bus.dropOwner(agentId);
     await this.onPermissionResolved(agentId, null, "the agent was archived").catch((error) => console.error("[playbooks] permission gate close failed:", errorText(error)));
     // Its host is this daemon: whoever waits for it there sees that it is gone.
-    if (this.remoteOf(agentId)) return;
-    const decider = this.deciderOf(agentId);
+    if (this.remoteOf(agentId) && (await this.isHostedHere(agentId))) return;
+    const decider = this.deciderOf(agentId, false);
     if (decider) {
       this.stoppedDeciders.add(agentId);
       await this.escalate(decider.run.id, decider.gate.id, "its agent was archived before deciding");
@@ -10041,7 +10066,7 @@ export class Runtime {
     for (const run of this.runsOfManager(agentId)) {
       if (!run.archivedAt) await this.archiveRun(run.id).catch(() => undefined);
     }
-    const step = this.stepRunOf(agentId);
+    const step = this.stepRunOf(agentId, false);
     if (step) await this.onStepTurnEnded(step.run.id, agentId, "lost");
   }
 

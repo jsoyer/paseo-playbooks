@@ -916,11 +916,11 @@ export function currentAttempt(run: Run, stepId: string): Attempt | null {
   return runStep(run, stepId).attempts.at(-1) ?? null;
 }
 
-/** Finds the run step whose latest attempt belongs to this agent. */
-export function findAttemptByAgent(run: Run, agentId: string): { stepId: string; attempt: Attempt } | null {
+/** Finds the run step whose latest attempt belongs to this agent. `hosted: false`: only an attempt without a host, whose agent may have the id of one elsewhere. */
+export function findAttemptByAgent(run: Run, agentId: string, hosted = true): { stepId: string; attempt: Attempt } | null {
   for (const [stepId, state] of Object.entries(run.steps)) {
     const attempt = state.attempts.at(-1);
-    if (attempt?.agentId === agentId) return { stepId, attempt };
+    if (attempt?.agentId === agentId && (hosted || !attempt.host)) return { stepId, attempt };
   }
   return null;
 }
