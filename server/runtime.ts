@@ -6950,7 +6950,7 @@ export class Runtime {
           await this.remotePause();
           continue;
         }
-        return this.recordRemoteEnd(agentId, async () => {
+        return () => this.recordRemoteEnd(agentId, async () => {
           await this.closeRemoteGates(runId, stepId, agentId, "its host was lost");
           await this.failRemoteStep(runId, stepId, agentId, `lost contact with host "${host.serverId}" while agent ${agentId} was working: ${errorText(error)}`);
         });
@@ -6958,16 +6958,12 @@ export class Runtime {
       if (!this.remoteAttempt(runId, stepId, agentId)) return null;
       if (turn.kind === "ended") {
         const { turnEnd, text } = turn;
-        const sends = this.remoteSends.get(agentId);
         // The agent was sent a prompt while this turn was read: another turn follows, whose result counts.
-        if (sends && (sends.open > 0 || sends.count !== sent)) {
+        if (this.promptedSince(agentId, sent)) {
           await this.remotePause();
           continue;
         }
-        return this.recordRemoteEnd(agentId, async () => {
-          await this.closeRemoteGates(runId, stepId, agentId, "the agent's turn ended");
-          await this.onRemoteTurnEnded(runId, stepId, agentId, turnEnd, text);
-        });
+        return () => this.onRemoteTurnEnded(runId, stepId, agentId, turnEnd, text, sent);
       }
       working();
       if (turn.kind === "permission") {
@@ -6983,15 +6979,23 @@ export class Runtime {
     }
   }
 
-  /** Announces, in the same turn as the decision, that this turn is being recorded; `remoteEnds` holds until it is. */
-  private recordRemoteEnd(agentId: string, record: () => Promise<void>): () => Promise<void> {
+  /** Records the end of a turn; `remoteEnds` holds from this very moment until it is done, and a nudge waits for that. */
+  private async recordRemoteEnd(agentId: string, record: () => Promise<void>): Promise<void> {
     let done!: () => void;
     const ending = new Promise<void>((resolve) => (done = resolve));
     this.remoteEnds.set(agentId, ending);
-    return () => record().finally(() => {
+    try {
+      await record();
+    } finally {
       if (this.remoteEnds.get(agentId) === ending) this.remoteEnds.delete(agentId);
       done();
-    });
+    }
+  }
+
+  /** Whether an agent on another host was sent a prompt after its count was `sent`, or is being sent one. */
+  private promptedSince(agentId: string, sent: number | undefined): boolean {
+    const sends = this.remoteSends.get(agentId);
+    return sends !== undefined && (sends.open > 0 || sends.count !== sent);
   }
 
   /** Sends a prompt to an agent on another host whose turn may be ending: the turn that is being waited for is then not its last. */
@@ -7039,15 +7043,32 @@ export class Runtime {
     await this.deliver(runId);
   }
 
-  /** Records the result block of a finished remote turn as the step's report, then ends the turn as for a local agent. */
-  private async onRemoteTurnEnded(runId: string, stepId: string, agentId: string, turnEnd: "completed" | "failed" | "lost", text: string | null): Promise<void> {
-    let problem: string | null = null;
-    if (turnEnd === "completed") {
-      const result = parseRemoteResult(text);
-      problem = result.ok ? await this.remoteResultProblem(runId, stepId, agentId, result) : result.error;
-      // The branch check takes time: a step that moved on meanwhile (canceled, timed out, another model) keeps nothing of this turn.
-      if (!this.remoteAttempt(runId, stepId, agentId)) return;
-      if (result.ok && !problem) {
+  /**
+   * Records the result block of a finished remote turn as the step's report, then ends the turn as for a local agent. `sent`: the
+   * prompts the agent had been sent when the turn was read. Reading its branch takes time: a prompt sent meanwhile starts another turn,
+   * which is waited for instead, and a step that moved on (canceled, timed out, another model) keeps nothing of this one.
+   */
+  private async onRemoteTurnEnded(runId: string, stepId: string, agentId: string, turnEnd: "completed" | "failed" | "lost", text: string | null, sent: number | undefined): Promise<void> {
+    await this.closeRemoteGates(runId, stepId, agentId, "the agent's turn ended");
+    const result = turnEnd === "completed" ? parseRemoteResult(text) : null;
+    const assessed = result?.ok ? await this.assessRemoteResult(runId, stepId, agentId, result) : null;
+    if (!this.remoteAttempt(runId, stepId, agentId)) return;
+    if (this.promptedSince(agentId, sent)) return this.watchRemoteStep(runId, stepId, agentId);
+    await this.recordRemoteEnd(agentId, async () => {
+      let problem = result && !result.ok ? result.error : assessed?.problem ?? null;
+      if (result) {
+        await this.store.mutate(runId, (current) => {
+          const last = current.steps[stepId]?.attempts.at(-1);
+          if (current.steps[stepId]?.status !== "running" || last?.agentId !== agentId) return;
+          // What an earlier turn said of its branch goes with that turn.
+          delete last.branch;
+          delete last.branchCheck;
+          if (assessed?.branch !== undefined) last.branch = assessed.branch;
+          if (assessed?.check) last.branchCheck = assessed.check;
+          if (assessed?.check?.result === "unverified") engine.noteEvent(current, "remote_branch_unverified", stepId, `branch "${assessed.branch}" of attempt ${last.n} could not be checked: ${assessed.check.detail}`, nowIso());
+        });
+      }
+      if (result?.ok && !problem) {
         try {
           await this.report(agentId, result.report);
         } catch (error) {
@@ -7059,15 +7080,15 @@ export class Runtime {
         const detail = problem;
         await this.store.mutate(runId, (current) => engine.noteEvent(current, "remote_result_refused", stepId, detail, nowIso()));
       }
-    }
-    await this.onStepTurnEnded(runId, agentId, turnEnd, true, false, problem);
+      await this.onStepTurnEnded(runId, agentId, turnEnd, true, false, problem);
+    });
   }
 
-  /** Everything wrong with a remote result, told at once since the agent is asked only once more; null when it can be recorded. Stores the branch and its check. */
-  private async remoteResultProblem(runId: string, stepId: string, agentId: string, { report, branch }: Extract<RemoteResult, { ok: true }>): Promise<string | null> {
+  /** Everything wrong with a remote result, told at once since the agent is asked only once more (null when it can be recorded), and its branch as far as it can be told. */
+  private async assessRemoteResult(runId: string, stepId: string, agentId: string, { report, branch }: Extract<RemoteResult, { ok: true }>): Promise<{ problem: string | null; branch?: string | null; check?: BranchCheck }> {
     const run = this.store.get(runId);
     const attempt = this.remoteAttempt(runId, stepId, agentId);
-    if (!run || !attempt) return null;
+    if (!run || !attempt) return { problem: null };
     const problems: string[] = [];
     try {
       engine.recordReport(structuredClone(run), agentId, report, nowIso());
@@ -7080,19 +7101,10 @@ export class Runtime {
     const invalid = typeof branch === "string" ? branchNameProblem(branch) : null;
     if (branch === undefined && needed) problems.push('the `json` block has no "branch": give the branch you pushed, or null if you changed nothing');
     if (invalid && needed) problems.push(`branch "${branch}" ${invalid}`);
-    if (branch !== undefined && !invalid) {
-      const check = branch === null ? null : await this.checkRemoteBranch(run, attempt.host, agentId, branch);
-      if (check?.result === "missing" && needed) problems.push(`branch "${branch}" is not on \`origin\`: push it, or give the name you pushed`);
-      await this.store.mutate(runId, (current) => {
-        const last = current.steps[stepId]?.attempts.at(-1);
-        if (current.steps[stepId]?.status !== "running" || last?.agentId !== agentId) return;
-        last.branch = branch;
-        if (check) last.branchCheck = check;
-        else delete last.branchCheck;
-        if (check?.result === "unverified") engine.noteEvent(current, "remote_branch_unverified", stepId, `branch "${branch}" of attempt ${last.n} could not be checked: ${check.detail}`, nowIso());
-      });
-    }
-    return problems.length > 0 ? problems.join("; ") : null;
+    const known = branch === undefined || invalid ? {} : { branch };
+    const check = typeof known.branch === "string" ? await this.checkRemoteBranch(run, attempt.host, agentId, known.branch) : null;
+    if (check?.result === "missing" && needed) problems.push(`branch "${branch}" is not on \`origin\`: push it, or give the name you pushed`);
+    return { problem: problems.length > 0 ? problems.join("; ") : null, ...known, ...(check ? { check } : {}) };
   }
 
   /** Looks for the branch on the `origin` of the run's own checkout. The host's workspace only says whether it is the same repository. */
@@ -9028,15 +9040,22 @@ export class Runtime {
    */
   private async remindToReport(runId: string, stepId: string, agentId: string, attemptNo: number, problem = "it has no result"): Promise<boolean> {
     const host = this.store.get(runId)?.steps[stepId]?.attempts.at(-1)?.host;
+    // Its conversation was read over the network: the run may have been canceled or paused since.
+    const waits = () => !isPaused(this.store.get(runId)!) && this.waitsForRemoteAnswer(runId, stepId, agentId);
+    if (host && !waits()) return false;
     await this.store.mutate(runId, (current) => {
       if (current.planningOnly && current.steps[stepId]?.attempts.at(-1)?.n !== attemptNo) return;
       current.steps[stepId]!.attempts.at(-1)!.reminded = true;
     });
     try {
       this.guardDispatch(runId, stepId, agentId, attemptNo);
-      await this.sendStepContinuation(runId, stepId, agentId, async () => host
-        ? (await this.hosts.api(host)).agents.ref(agentId).send(remoteReportReminder(stepId, problem))
-        : this.api().agents.ref(agentId).send(reportReminder(stepId)));
+      if (host) {
+        const agent = (await this.hosts.api(host)).agents.ref(agentId);
+        await this.sendStepContinuation(runId, stepId, agentId, async () => {
+          if (!waits()) throw new Error("the run was canceled or paused");
+          await agent.send(remoteReportReminder(stepId, problem));
+        });
+      } else await this.sendStepContinuation(runId, stepId, agentId, () => this.api().agents.ref(agentId).send(reportReminder(stepId)));
     } catch (error) {
       console.error(`[playbooks] could not remind step "${stepId}" of ${runId} to report:`, errorText(error));
       return false;

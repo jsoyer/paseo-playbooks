@@ -273,7 +273,7 @@ describe("a nudge that meets the end of the turn", () => {
     expect(remote.agents.get("remote-1")!.sent).toHaveLength(2);
   });
 
-  it("opens the step again when the old turn was being recorded, and records the new one", async () => {
+  it("is not answered by the older result when it comes during the branch check", async () => {
     const { runtime, remote, store, step, settled } = await setup();
     await runtime.startStep("m", "run_x", "work", "");
     await vi.waitFor(() => expect(remote.agents.get("remote-1")!.finish).toHaveLength(1));
@@ -281,9 +281,32 @@ describe("a nudge that meets the end of the turn", () => {
     remote.state.onRefresh = checking.wait;
     remote.end("remote-1", block(RESULT));
     await vi.waitFor(() => expect(checking.wait).toHaveBeenCalled());
-    const nudged = runtime.nudgeStep("run_x", "work", "one more thing");
+    // The nudge does not wait for the check.
     remote.state.onRefresh = null;
+    await runtime.nudgeStep("run_x", "work", "one more thing");
     checking.open();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(step()).toMatchObject({ status: "running", attempts: [{ report: null }] });
+    expect(history(store, "step_reported")).toEqual([]);
+    await vi.waitFor(() => expect(remote.agents.get("remote-1")!.finish).toHaveLength(1));
+    remote.end("remote-1", block(again));
+    await settled("reported");
+    expect(step().attempts).toMatchObject([{ report: { summary: "Second pass" } }]);
+  });
+
+  it("opens the step again when the old turn is being recorded, and records the new one", async () => {
+    const { runtime, remote, store, step, settled } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    const recording = barrier();
+    const report = vi.spyOn(runtime, "report").mockImplementationOnce(async (...input) => {
+      await recording.wait();
+      report.mockRestore();
+      return runtime.report(...input);
+    });
+    remote.end("remote-1", block(RESULT));
+    await vi.waitFor(() => expect(recording.wait).toHaveBeenCalled());
+    const nudged = runtime.nudgeStep("run_x", "work", "one more thing");
+    recording.open();
     await nudged;
     expect(step().status).toBe("running");
     expect(history(store, "step_reopened")).toHaveLength(1);
@@ -291,6 +314,41 @@ describe("a nudge that meets the end of the turn", () => {
     remote.end("remote-1", block(again));
     await settled("reported");
     expect(step().attempts).toMatchObject([{ report: { summary: "Second pass" } }]);
+  });
+
+  it.each(["cancelRun", "pauseRun"] as const)("no reminder is sent once the run changed while the conversation was read (%s)", async (how) => {
+    const { runtime, remote } = await setup();
+    await runtime.startStep("m", "run_x", "work", "");
+    const original = remote.api.agents.ref;
+    let changed = false;
+    remote.api.agents.ref = (id: string) => ({
+      ...original(id),
+      timeline: { refetch: async (options?: { limit?: number }) => {
+        if (options?.limit === 30 && !changed) {
+          changed = true;
+          await (how === "cancelRun" ? runtime.cancelRun("run_x", "stop", null) : runtime.pauseRun("run_x"));
+        }
+        return original(id).timeline.refetch();
+      } },
+    }) as never;
+    remote.end("remote-1", "no block here");
+    await vi.waitFor(() => expect(changed).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(remote.agents.get("remote-1")!.sent).toHaveLength(1);
+  });
+
+  it("a later failure does not keep the branch of the turn before", async () => {
+    const { runtime, remote, step, settled } = await setup({ branches: ["feat/x"] });
+    await runtime.startStep("m", "run_x", "work", "");
+    remote.end("remote-1", block(RESULT));
+    await settled("reported");
+    expect(step().attempts[0]!.branchCheck).toMatchObject({ result: "found" });
+    await runtime.nudgeStep("run_x", "work", "Redo it");
+    remote.end("remote-1", block({ outcome: "failure", summary: "I deleted the branch", outputs: {} }));
+    await settled("reported");
+    expect(step().attempts[0]!.report!.outcome).toBe("failure");
+    expect(step().attempts[0]).not.toHaveProperty("branch");
+    expect(step().attempts[0]).not.toHaveProperty("branchCheck");
   });
 
   it("records the old turn when the nudge could not be sent", async () => {
