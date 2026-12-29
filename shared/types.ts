@@ -892,6 +892,9 @@ export const BranchCheckSchema = z.object({
 });
 export type BranchCheck = z.infer<typeof BranchCheckSchema>;
 
+/** A prompt for an agent on another host that this host may not have yet, with the mark that ends it. */
+const OwedPromptSchema = z.object({ mark: z.string(), text: z.string() });
+
 export const AttemptSchema = z.object({
   /** Bound at review start, consumed at implementation start. Neither is authority on its own. */
   reviewReceipt: ReviewReceiptSchema.optional(),
@@ -917,6 +920,9 @@ export const AttemptSchema = z.object({
   /** On another host: the branch the agent says it pushed, null when it changed nothing. Its own word: see `branchCheck`. */
   branch: z.string().nullable().optional(),
   branchCheck: BranchCheckSchema.optional(),
+  /** On another host: how many prompts the plugin saved for this attempt, and the last one until that host has it (ADR 2026-12-29-owed-prompts). */
+  prompts: z.number().int().optional(),
+  owed: OwedPromptSchema.optional(),
   /** Last assistant text when the agent ended without reporting. */
   lastMessage: z.string().nullable(),
   outcome: z.string().nullable(),
@@ -1165,7 +1171,7 @@ export const GateSchema = z.object({
   /** With a role decider: the agent deciding it, once started. */
   deciderAgentId: z.string().nullable().default(null),
   /** That agent runs on another host, since then. Absent on the plugin's own daemon. */
-  remoteDecider: z.object({ host: StepHostSchema, since: z.string() }).optional(),
+  remoteDecider: z.object({ host: StepHostSchema, since: z.string(), owed: OwedPromptSchema.optional() }).optional(),
   /** What the role decider's agent spent. */
   usage: UsageSchema.nullable().optional(),
   /** Set when the manager or role decider left the gate to a human: its reason. */

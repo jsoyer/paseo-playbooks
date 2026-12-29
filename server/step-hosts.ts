@@ -37,6 +37,11 @@ export function neverSent(error: unknown): boolean {
   return lost !== null && (lost as Error & { outcome?: string }).outcome !== "unknown";
 }
 
+/** Whether the host itself said no to a request, so that it was not carried out. What may only mean that its answer is missing does not count. */
+export function refusedByHost(error: unknown): boolean {
+  return error instanceof Error && lostConnection(error) === null && !(error instanceof HostUnreachableError) && !/time(d )?out|closed|disposed|not connected/i.test(error.message);
+}
+
 /**
  * Waits for a call to a host for at most `ms`, then the host counts as unreachable: the SDK can wait for a lost connection to come
  * back, for as long as that takes. A value that arrives later goes to `late`.

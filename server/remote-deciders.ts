@@ -1,6 +1,7 @@
 import { type Gate, isActive, type StepHost } from "../shared/types";
 import { hostText } from "./host-text";
 import { parseRemoteDecision } from "./remote-result";
+import type { OwedPrompt } from "./remote-prompts";
 import type { RunStore } from "./store";
 
 /** How long a decider on another host may take before a human is asked. */
@@ -18,6 +19,8 @@ export interface RemoteDecidersRuntime {
   read(host: StepHost, agentId: string): Promise<DeciderTurn>;
   /** Sends a prompt; false when it could not be sent. */
   send(host: StepHost, agentId: string, prompt: string): Promise<boolean>;
+  /** The agent is idle and may never have got its question: looks, and sends it if so. Returns why the host refused it, or null; throws when it cannot be told. */
+  settle(runId: string, gateId: string, host: StepHost, agentId: string, owed: OwedPrompt): Promise<string | null>;
   recordUsage(runId: string, gateId: string): Promise<void>;
   /** As `report_gate_decision`, with the same checks. Returns why the gate refused it, or null. */
   decide(agentId: string, decision: { decision: string; comment: string }): Promise<string | null>;
@@ -75,6 +78,15 @@ export class RemoteDeciders {
       let turn: DeciderTurn;
       try {
         turn = await runtime.read(host, agentId);
+        const owed = this.open(runId, gateId, agentId)?.remoteDecider.owed;
+        if (owed && turn.kind === "ended" && turn.turnEnd !== "lost") {
+          const refused = await runtime.settle(runId, gateId, host, agentId, owed);
+          if (refused) return refused;
+          failures = 0;
+          reached = Date.now();
+          await runtime.pause();
+          continue;
+        }
         failures = 0;
         reached = Date.now();
       } catch (error) {
