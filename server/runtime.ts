@@ -86,6 +86,7 @@ import { REMOTE_RESULT_RULE, remoteReportReminder, remoteSilenceReminder, remote
 import { finalAssistantText, parseRemoteResult, type RemoteResult } from "./remote-result";
 import { branchNameProblem } from "./branch-name";
 import { HostUnreachableError, lostConnection, StepHosts } from "./step-hosts";
+import { listRemoteAgents, subagentsOf } from "./remote-agents";
 import { appliedPolicy, denyMessage, oneTimeRule, describePermission, describeQuestion, type PermissionRequestLike } from "./permissions";
 import { renderTemplate, templateRefs } from "../shared/vars";
 import { Backoff, describeRemovalError } from "./backoff";
@@ -255,6 +256,8 @@ function preapprove(config: AgentConfig, provider: string, tools: string[]): Age
 const REMOTE_WAIT_MS = 60_000;
 /** Between two reads of a remote agent that failed, or that waits for a permission. */
 const REMOTE_RETRY_MS = 5_000;
+/** Between two looks for requests of a remote step agent's own subagents: the wait on the step agent does not report them. */
+const REMOTE_SCAN_MS = 15_000;
 /** Between the reads that confirm a permission answer on another host: `respondToPermission` only sends it. */
 const REMOTE_CONFIRM_MS = [100, 400, 1_000, 2_000, 4_000];
 /** Failed reads in a row after which a running remote step fails. */
@@ -792,6 +795,8 @@ export class Runtime {
   private readonly checkoutClaims: Array<{ key: string }> = [];
   /** Steps (`runId/stepId`) the plugin starts once the step that edits their checkout, the value, has ended. */
   private readonly checkoutWaits = new Map<string, string>();
+  /** Subagents on another host that raised a request, with the step agent they work for. */
+  private readonly remoteSubagents = new Map<string, string>();
   /** Prompts sent to each agent on another host: `count` changes when one leaves and when it arrived, `open` are on their way. */
   private readonly remoteSends = new Map<string, { count: number; open: number }>();
   /** Turns of agents on another host that are being recorded: a nudge waits for that. */
@@ -886,7 +891,7 @@ export class Runtime {
 
   constructor(
     private readonly store: RunStore,
-    private readonly options: { dataDir?: string; /** Tests: between two reads of a remote step agent that failed (default 5 s). */ remoteRetryMs?: number; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; stepReadinessMs?: number; workspaceRetryDelaysMs?: readonly number[] } = {},
+    private readonly options: { dataDir?: string; /** Tests: between two reads of a remote step agent that failed (default 5 s). */ remoteRetryMs?: number; /** Tests: between two looks at the subagents of a remote step agent (default 15 s). */ remoteScanMs?: number; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; stepReadinessMs?: number; workspaceRetryDelaysMs?: readonly number[] } = {},
     private readonly discovery?: StepDiscovery,
   ) {
     const dir = options.dataDir ?? path.dirname(store.dir);
@@ -1527,7 +1532,60 @@ export class Runtime {
   /** Whether the run still goes on and this remote agent still is its step's running attempt. */
   private waitsForRemoteAnswer(runId: string, stepId: string, agentId: string): boolean {
     const run = this.store.get(runId);
-    return run !== undefined && isActive(run) && this.remoteAttempt(runId, stepId, agentId) !== null;
+    return run !== undefined && isActive(run) && this.remoteAttempt(runId, stepId, this.remoteRoot(runId, stepId, agentId)) !== null;
+  }
+
+  /** The step agent a request on another host counts for: the agent itself, or the one its subagent works for. */
+  private remoteRoot(runId: string, stepId: string, agentId: string): string {
+    const known = this.remoteSubagents.get(agentId);
+    const run = this.store.get(runId);
+    const attempt = run?.steps[stepId]?.attempts.at(-1);
+    if (known || !run || !attempt?.host || attempt.agents.some((agent) => agent.agentId === agentId)) return known ?? agentId;
+    // After a restart only the gate tells: opened while this agent worked on the step, it is one of its subagents'.
+    const since = attempt.agents.at(-1)?.at ?? attempt.startedAt;
+    return run.gates.some((gate) => gate.stepId === stepId && gate.status === "pending" && gate.permission?.agentId === agentId && gate.requestedAt >= since) ? attempt.agentId : agentId;
+  }
+
+  /** Closes the open permission gates of a remote step agent and of its subagents. */
+  private async closeRemoteGates(runId: string, stepId: string, agentId: string, why: string): Promise<void> {
+    const gates = this.store.get(runId)?.gates.filter((gate) => gate.kind === "permission" && gate.status === "pending" && gate.stepId === stepId) ?? [];
+    const agents = new Set(gates.flatMap((gate) => (gate.permission && this.remoteRoot(runId, stepId, gate.permission.agentId) === agentId ? [gate.permission.agentId] : [])));
+    for (const id of agents) await this.onPermissionResolved(id, null, why);
+  }
+
+  /** Looks for requests of the subagents of a remote step agent until `done`. A look that fails is made again: the wait on the step agent tells whether the host is lost. */
+  private async watchRemoteSubagents(runId: string, stepId: string, agentId: string, done: () => boolean): Promise<void> {
+    let failed = false;
+    for (;;) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, this.options.remoteScanMs ?? REMOTE_SCAN_MS);
+        (timer as unknown as { unref?: () => void }).unref?.();
+      });
+      const attempt = this.remoteAttempt(runId, stepId, agentId);
+      if (!attempt || done()) return;
+      try {
+        await this.scanRemoteSubagents(runId, stepId, agentId, attempt.host);
+        failed = false;
+      } catch (error) {
+        if (!failed) console.error(`[playbooks] could not look for requests of the subagents of ${agentId} on host "${attempt.host.serverId}":`, errorText(error));
+        failed = true;
+      }
+    }
+  }
+
+  private async scanRemoteSubagents(runId: string, stepId: string, agentId: string, host: StepHost): Promise<void> {
+    const api = await this.hosts.api(host);
+    const project = (await api.agents.ref(agentId).refresh())?.project?.projectKey;
+    if (!project) return;
+    for (const agent of subagentsOf(await listRemoteAgents(api, { projectKeys: [project] }), agentId, host.serverId)) {
+      for (const request of (agent.pendingPermissions ?? []) as Array<PermissionRequestLike & { kind: string }>) {
+        if (!this.remoteAttempt(runId, stepId, agentId)) return;
+        this.remoteAgents.set(agent.id, { host, runId });
+        this.remoteSubagents.set(agent.id, agentId);
+        if (request.kind === "tool") await this.onPermissionRequested({ id: agent.id, parentAgentId: agentId }, request);
+        else await this.noteRemoteQuestion(runId, stepId, agent.id, host, request);
+      }
+    }
   }
 
   /**
@@ -1677,7 +1735,7 @@ export class Runtime {
     this.sweepingRemote.add(key);
     try {
       const run = this.store.get(runId);
-      const attempt = run && isActive(run) ? this.remoteAttempt(runId, stepId, agentId) : null;
+      const attempt = run && isActive(run) ? this.remoteAttempt(runId, stepId, this.remoteRoot(runId, stepId, agentId)) : null;
       if (!attempt) return await this.onPermissionResolved(agentId, requestId, "its step no longer waits for it");
       const current = (await (await this.hosts.api(attempt.host)).agents.ref(agentId).refresh())?.agent;
       const open = current && !current.archivedAt && current.pendingPermissions?.some((request) => request.id === requestId);
@@ -6632,6 +6690,11 @@ export class Runtime {
           if (attempt.host && (attempt.agentId === agentId || attempt.agents.some((agent) => agent.agentId === agentId))) return { host: attempt.host, runId: run.id };
         }
       }
+      // A subagent of a step agent there: the plugin knows it by its gate.
+      for (const gate of run.gates) {
+        const host = gate.kind === "permission" && gate.permission?.agentId === agentId ? run.steps[gate.stepId]?.attempts.at(-1)?.host : undefined;
+        if (host) return { host, runId: run.id };
+      }
     }
     return null;
   }
@@ -6672,9 +6735,14 @@ export class Runtime {
   private watchRemoteStep(runId: string, stepId: string, agentId: string): void {
     if (this.remoteWatches.has(agentId)) return;
     this.remoteWatches.add(agentId);
+    let ended = false;
+    void this.watchRemoteSubagents(runId, stepId, agentId, () => ended).catch((error: unknown) => console.error(`[playbooks] stopped looking for requests of the subagents of ${agentId}:`, errorText(error)));
     void this.followRemoteStep(runId, stepId, agentId)
       // Released first: recording the end may send the agent a new turn, which is waited for afresh.
-      .finally(() => this.remoteWatches.delete(agentId))
+      .finally(() => {
+        ended = true;
+        this.remoteWatches.delete(agentId);
+      })
       .then((end) => end?.())
       .catch((error: unknown) => console.error(`[playbooks] could not follow step "${stepId}" of ${runId} on its host:`, errorText(error)));
   }
@@ -6704,7 +6772,7 @@ export class Runtime {
           continue;
         }
         return this.recordRemoteEnd(agentId, async () => {
-          await this.onPermissionResolved(agentId, null, "its host was lost");
+          await this.closeRemoteGates(runId, stepId, agentId, "its host was lost");
           await this.failRemoteStep(runId, stepId, agentId, `lost contact with host "${host.serverId}" while agent ${agentId} was working: ${errorText(error)}`);
         });
       }
@@ -6718,7 +6786,7 @@ export class Runtime {
           continue;
         }
         return this.recordRemoteEnd(agentId, async () => {
-          await this.onPermissionResolved(agentId, null, "the agent's turn ended");
+          await this.closeRemoteGates(runId, stepId, agentId, "the agent's turn ended");
           await this.onRemoteTurnEnded(runId, stepId, agentId, turnEnd, text);
         });
       }

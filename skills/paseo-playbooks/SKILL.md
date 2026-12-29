@@ -188,7 +188,7 @@ tiers:
 - After a restart of the plugin's daemon the plugin does nothing until its first local event: an agent turn on that daemon, a playbook
   tool call, or the panel being opened. Until then a remote step that has finished still shows `running`. Open the panel to wake it,
   above all for a run with no manager.
-- Its tool permission requests follow `permissions.remote`, not the local policy, and are answered on its host. Unless you write
+- Its tool permission requests, and those of its own subagents there, follow `permissions.remote`, not the local policy, and are answered on its host. Unless you write
   `permissions: { remote: { on_request: authorize } }`, a human decides each one in a gate (or it is denied, when the local policy is
   `deny`), so an unattended run needs that setting or a `mode` that does not ask. A gate whose host cannot be reached stays open. Questions and plans are answered by a human in the agent's conversation on its host.
 - The panel opens its conversation on its host, when the app is connected to that host.

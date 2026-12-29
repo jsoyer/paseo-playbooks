@@ -367,3 +367,92 @@ describe("permissions.remote", () => {
     }
   });
 });
+
+describe("a request of a subagent of a remote step agent", () => {
+  it("is allowed on its host by an explicit authorize, once, while the step goes on", async () => {
+    const { store, remote, local, run } = await started("authorize");
+    remote.spawn("kid", "remote-1");
+    remote.ask("kid", bash("k1"));
+    await vi.waitFor(() => expect(history(store, "permission_authorized")).toHaveLength(1));
+    expect(history(store, "permission_authorized")[0]).toMatch(/subagent of the step agent of "work".*permissions\.remote\.on_request: authorize/);
+    // Seen again by later scans, with the answer still on its way.
+    remote.agents.get("kid")!.pending.push(bash("k1") as never);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(remote.answers).toEqual([{ agentId: "kid", requestId: "k1", behavior: "allow" }]);
+    expect(local.answers).toEqual([]);
+    expect(run().steps.work!.status).toBe("running");
+  });
+
+  it("goes to a human by default, and the decision goes to the subagent", async () => {
+    const { remote, local, gate, decide, run } = await started();
+    remote.spawn("kid", "remote-1");
+    remote.spawn("grandkid", "kid");
+    remote.ask("grandkid", bash("k1"));
+    const opened = await gate();
+    expect(opened).toMatchObject({ stepId: "work", permission: { agentId: "grandkid", requestId: "k1" } });
+    await decide(opened.id, "allow");
+    expect(remote.answers).toEqual([{ agentId: "grandkid", requestId: "k1", behavior: "allow" }]);
+    expect(local.answers).toEqual([]);
+    expect(run().gates).toHaveLength(1);
+  });
+
+  it("is found past the first page", async () => {
+    const { remote, gate } = await started();
+    remote.state.pageSize = 2;
+    for (let n = 0; n < 5; n++) remote.add(`other-${n}`);
+    remote.spawn("kid", "remote-1");
+    remote.ask("kid", bash("k1"));
+    expect(await gate()).toMatchObject({ permission: { agentId: "kid" } });
+  });
+
+  it("is left alone when the agent is not under the step agent of this host", async () => {
+    const { remote, run } = await started("authorize");
+    remote.spawn("stranger", "someone");
+    remote.spawn("loop-a", "loop-b");
+    remote.spawn("loop-b", "loop-a");
+    remote.spawn("elsewhere", "remote-1", { "paseo.parent-server-id": "srv_other" });
+    for (const id of ["stranger", "loop-a", "elsewhere"]) remote.ask(id, bash(`${id}-1`));
+    const scans = remote.list.mock.calls.length;
+    await vi.waitFor(() => expect(remote.list.mock.calls.length).toBeGreaterThan(scans + 2));
+    expect(remote.answers).toEqual([]);
+    expect(run().gates).toEqual([]);
+  });
+
+  it("keeps its gate across a restart, and the decision still reaches the host", async () => {
+    const { runtime, remote, local, gate, reopen } = await started();
+    remote.spawn("kid", "remote-1");
+    remote.ask("kid", bash("k1"));
+    const opened = await gate();
+    await runtime.dispose();
+    const again = await reopen(() => undefined);
+    await again.runtime.decideGate("run_x", opened.id, { decision: "allow", comment: null, by: "Ada", via: "panel", now: new Date().toISOString() });
+    expect(remote.answers).toEqual([{ agentId: "kid", requestId: "k1", behavior: "allow" }]);
+    expect(local.answers).toEqual([]);
+    expect(again.store.get("run_x")!.gates).toMatchObject([{ status: "allow" }]);
+  });
+
+  it("closes its gate when it was answered on the host, or when the step's turn ends", async () => {
+    const { runtime, remote, run, gate, settled } = await started();
+    remote.spawn("kid", "remote-1");
+    remote.ask("kid", bash("k1"));
+    await gate();
+    remote.agents.get("kid")!.pending = [];
+    await (runtime as unknown as { sweepPermissions(scan: boolean): Promise<void> }).sweepPermissions(false);
+    await vi.waitFor(() => expect(run().gates[0]!.status).toBe("dismissed"));
+    remote.ask("kid", bash("k2"));
+    await gate();
+    remote.end("remote-1", block(RESULT));
+    await settled("reported");
+    expect(PENDING(run())).toEqual([]);
+  });
+
+  it("that only a human can answer is told once", async () => {
+    const { remote, store } = await started("authorize");
+    remote.spawn("kid", "remote-1");
+    remote.ask("kid", { id: "q1", name: "AskUserQuestion", kind: "question" });
+    await vi.waitFor(() => expect(history(store, "remote_permission")).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(history(store, "remote_permission")).toEqual([expect.stringMatching(/agent kid on host "srv_gpu" waits for a human/)]);
+    expect(remote.answers).toEqual([]);
+  });
+});

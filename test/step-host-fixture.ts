@@ -39,30 +39,40 @@ type Item = { item: { type: string; text: string } };
 type Status = "idle" | "error" | "permission" | "timeout";
 export interface PermissionRequest { id: string; name: string; kind: string; input?: unknown }
 export interface PermissionAnswer { agentId: string; requestId: string; behavior: string; message?: string }
-interface FakeAgent { pending: PermissionRequest[]; id: string; options?: Record<string, unknown>; status: string; archivedAt: string | null; entries: Item[]; sent: string[]; reloads: number; finish: Array<(status: Status) => void>; ended: Status[] }
+interface FakeAgent { labels: Record<string, string>; pending: PermissionRequest[]; id: string; options?: Record<string, unknown>; status: string; archivedAt: string | null; entries: Item[]; sent: string[]; reloads: number; finish: Array<(status: Status) => void>; ended: Status[] }
 
 /** One daemon. A turn runs from `send` until the test ends it with `end`. */
 export function fakeDaemon(name: string) {
   const agents = new Map<string, FakeAgent>();
   /** `dropAnswers`: permission answers are sent and never arrive, as on a link that just died. `ignoreStops`: a host too slow to stop its agent yet. */
-  const state = { down: null as string | null, openError: null as string | null, dropAnswers: false, ignoreStops: false, originUrl: null as string | null, onRefresh: null as (() => Promise<void>) | null, /** Before a conversation is read. */ onTimeline: null as (() => Promise<void>) | null };
+  const state = { pageSize: 200, down: null as string | null, openError: null as string | null, dropAnswers: false, ignoreStops: false, originUrl: null as string | null, onRefresh: null as (() => Promise<void>) | null, /** Before a conversation is read. */ onTimeline: null as (() => Promise<void>) | null };
   const answers: PermissionAnswer[] = [];
   const opened: unknown[] = [];
   const guard = () => {
     if (state.down) throw new Error(state.down);
   };
   const add = (id: string, options?: Record<string, unknown>): FakeAgent => {
-    const agent: FakeAgent = { id, pending: [], status: "idle", archivedAt: null, entries: [], sent: [], reloads: 0, finish: [], ended: [], ...(options ? { options } : {}) };
+    const agent: FakeAgent = { id, labels: (options?.labels as Record<string, string> | undefined) ?? {}, pending: [], status: "idle", archivedAt: null, entries: [], sent: [], reloads: 0, finish: [], ended: [], ...(options ? { options } : {}) };
     agents.set(id, agent);
     return agent;
   };
+  const snapshot = (agent: FakeAgent) => ({ id: agent.id, status: agent.status, archivedAt: agent.archivedAt, provider: "claude", model: null, workspaceId: "ws", labels: agent.labels, pendingPermissions: [...agent.pending] });
+  /** The agents of the project, one page at a time, as the SDK lists them: archived ones only when asked for. */
+  const list = vi.fn(async (input: { filter?: { labels?: Record<string, string>; includeArchived?: boolean }; page?: { limit: number; cursor?: string } } = {}) => {
+    guard();
+    const { labels = {}, includeArchived = false } = input.filter ?? {};
+    const all = [...agents.values()].filter((agent) => (includeArchived || !agent.archivedAt) && Object.entries(labels).every(([key, value]) => agent.labels[key] === value));
+    const from = Number(input.page?.cursor ?? 0);
+    const to = from + Math.min(input.page?.limit ?? 200, state.pageSize);
+    return { entries: all.slice(from, to).map((agent) => ({ agent: snapshot(agent), project: { projectKey: "proj" } })), pageInfo: { nextCursor: to < all.length ? String(to) : null, prevCursor: null, hasMore: to < all.length } };
+  });
   const ref = (id: string) => ({
     id,
     refresh: async () => {
       await state.onRefresh?.();
       guard();
       const agent = agents.get(id);
-      return agent ? { agent: { id, status: agent.status, archivedAt: agent.archivedAt, provider: "claude", model: null, workspaceId: "ws", pendingPermissions: [...agent.pending] } } : null;
+      return agent ? { agent: snapshot(agent), project: { projectKey: "proj" } } : null;
     },
     send: async (text: string) => {
       guard();
@@ -110,7 +120,7 @@ export function fakeDaemon(name: string) {
     dispose: async () => {
       for (const agent of agents.values()) for (const finish of agent.finish.splice(0)) finish("timeout");
     },
-    agents: { ref, list: async () => ({ entries: [] }) },
+    agents: { ref, list: name === "remote" ? list : async () => ({ entries: [] }) },
     workspaces: {
       ref: (id: string) => ({ refresh: async () => ({ id, ...(state.originUrl ? { gitRuntime: { remoteUrl: state.originUrl } } : {}) }), agents: { create } }),
       open: async (input: unknown) => {
@@ -144,7 +154,13 @@ export function fakeDaemon(name: string) {
     state.down = reason;
     for (const agent of agents.values()) for (const finish of agent.finish.splice(0)) finish("error");
   };
-  return { api, agents, answers, state, opened, create, add, ask, end, drop };
+  /** An agent another one started: it carries its parent in a label. */
+  const spawn = (id: string, parent: string, labels: Record<string, string> = {}) => {
+    const agent = add(id, { labels: { "paseo.parent-agent-id": parent, ...labels } });
+    agent.status = "running";
+    return agent;
+  };
+  return { api, agents, answers, state, opened, create, list, add, spawn, ask, end, drop };
 }
 
 /** What the SDK's client throws once its connection dropped, until it reconnects by itself. */
@@ -190,7 +206,7 @@ function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
   const { workspaces, providers } = daemon.api;
   const api = {
     ...daemon.api,
-    agents: { ...daemon.api.agents, ref },
+    agents: { ...daemon.api.agents, ref, list: async (input: Parameters<typeof daemon.list>[0]) => (check(), daemon.list(input)) },
     workspaces: { ...workspaces, open: async (input: unknown) => (check(), { ...(await workspaces.open(input)), agents: { create } }) },
     providers: {
       listModes: async () => (check(), providers.listModes()),
@@ -244,7 +260,7 @@ export async function setup(options: { source?: string; autoStart?: boolean; /**
   });
   const paseo = { ...local.api, hosts: { client, list: listHosts } };
   const open = async (runs = store) => {
-    const runtime = new Runtime(runs, { autoStartAgents: options.autoStart ?? false, remoteRetryMs: options.retryMs ?? 1, pollMs: 60_000 });
+    const runtime = new Runtime(runs, { autoStartAgents: options.autoStart ?? false, remoteRetryMs: options.retryMs ?? 1, pollMs: 60_000, remoteScanMs: 5 });
     runtimes.push(runtime);
     await runtime.attach(paseo as never);
     return runtime;
