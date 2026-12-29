@@ -7,7 +7,7 @@ import { bindReview, isPlanReview, rememberRejection, reviewAccess, reviewTrial 
 import { guardDecider, guardPlanning, holdPlan, mayPlan, reviewable } from "./planning-only";
 import { record } from "./event-core";
 import { blockEntrySteps, blockStepIds, holdsBlock, innermostBlock } from "../shared/slots";
-import { ADMISSION_CHOICES, PERMISSION_CHOICES, askChoices, askReportSummary, askHumanText, askTransitionOf, choicesOfGate, GATE_SUMMARY_MAX, outcomeTransition, isDeferred, waitsForHuman } from "../shared/gates";
+import { ADMISSION_CHOICES, PERMISSION_CHOICES, askChoices, askReportSummary, askHumanText, askTransitionOf, choicesOfGate, GATE_SUMMARY_MAX, isPartialRequest, outcomeTransition, isDeferred, waitsForHuman } from "../shared/gates";
 import { parse as parseYaml, stringify as toYaml } from "yaml";
 import type { DismissedFinding, GateWaitCondition, PoolPass, AfterTask, AskChoice, Attempt, AttemptAgent, FanoutChild, FanoutState, Gate, GateDecider, Job, Playbook, RateHold, Run, RunDefinition, RunStep, RunWorktree, Step, StepHost, Transition, VarValue, When } from "../shared/types";
 import { isActive, isUnavailableHold, isAgentlessAttempt, isFanoutAttempt, isManagerless, MAX_FANOUT_PAST, MAX_POOL_PASSES, isPaused, isPipeline, isStepDone, isStepLive, isTerminal, restartBlocker, runningAfterTasks } from "../shared/types";
@@ -2828,6 +2828,7 @@ export function dismissPermissionGates(run: Run, agentId: string, requestId: str
 /** A human allows or denies a permission request; the runtime then answers the agent. */
 function decidePermission(run: Run, gate: Gate, decision: GateDecision, fx: Effects): Effects {
   if (decision.via === "manager" || decision.via === "role") throw new EngineError(`gate "${gate.id}" is an agent's tool permission request: a human decides it in the Playbooks panel`);
+  if (decision.decision === "allow" && isPartialRequest(gate)) throw new EngineError(`gate "${gate.id}" shows only part of the request, so it cannot be allowed here: deny it, or answer it in the agent's conversation on its host`);
   const choice = PERMISSION_CHOICES.find((candidate) => candidate.id === decision.decision);
   if (!choice) throw new EngineError(`"${decision.decision}" is not a choice of gate "${gate.id}" (${PERMISSION_CHOICES.map((c) => c.id).join(", ")})`);
   gate.status = choice.id;
@@ -2845,12 +2846,12 @@ function decidePermission(run: Run, gate: Gate, decision: GateDecision, fx: Effe
  * `openPermissionGate` for an agent on another host. `fingerprint` says what the request asks for: its host may use an id again, so
  * only an open gate for the same thing keeps another from opening.
  */
-export function openRemotePermissionGate(run: Run, input: Parameters<typeof openPermissionGate>[1] & { fingerprint: string }, now: string): Gate | null {
+export function openRemotePermissionGate(run: Run, input: Parameters<typeof openPermissionGate>[1] & { fingerprint: string; partial?: boolean }, now: string): Gate | null {
   const same = (gate: Gate) => gate.kind === "permission" && gate.permission?.agentId === input.agentId && gate.permission.requestId === input.requestId;
   if (run.gates.some((gate) => same(gate) && gate.status === "pending" && gate.permission!.fingerprint === input.fingerprint)) return null;
   // `openPermissionGate` opens one gate per id, for good: the fingerprint and the count make this one new.
   const gate = openPermissionGate(run, { ...input, requestId: `${input.requestId}/${input.fingerprint}/${run.gates.length}` }, now);
-  if (gate) gate.permission = { agentId: input.agentId, requestId: input.requestId, tool: input.tool, fingerprint: input.fingerprint };
+  if (gate) gate.permission = { agentId: input.agentId, requestId: input.requestId, tool: input.tool, fingerprint: input.fingerprint, ...(input.partial ? { partial: true } : {}) };
   return gate;
 }
 

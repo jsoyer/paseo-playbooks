@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Attempt, Gate, Run, StepHost } from "../shared/types";
 import { isActive } from "../shared/types";
 import * as engine from "./engine";
+import { REMOTE_REQUEST_MAX } from "../shared/gates";
 import { hostText } from "./host-text";
 import { appliedRemotePolicy, describePermission, oneTimeRule, permissionResponse, remoteDenyMessage, type PermissionRequestLike } from "./permissions";
 import { listRemoteAgents, subagentsOf } from "./remote-agents";
@@ -54,8 +55,17 @@ export function requestFingerprint({ kind, name, title, description, input, deta
   }
 }
 
+/** What a gate shows of a request: all of it, or its start and end with a line that says how much is missing. A human must not allow what they cannot see. */
+export function requestView(details: string, where: string): { details: string; partial?: true } {
+  if (details.length < REMOTE_REQUEST_MAX) return { details };
+  const [start, end] = [details.slice(0, 10_000), details.slice(-8_000)];
+  const missing = details.length - start.length - end.length;
+  return { partial: true, details: `This request is too long to be shown whole, so it cannot be allowed here. Deny it, or answer it in the agent's conversation ${where}.\n\n${start}\n\n[${missing} characters not shown]\n\n${end}` };
+}
+
 /** The host of the step agent, or of its subagent, whose request a gate holds; null for a request of an agent of this daemon. */
 export function gateHost(run: Run, gate: Gate): StepHost | null {
+  if (gate.permission?.here) return null;
   const agentId = gate.kind === "permission" ? gate.permission?.agentId : undefined;
   const host = agentId === undefined ? undefined : run.steps[gate.stepId]?.attempts.at(-1)?.host;
   // The gate's decider and chat agents sit on the same step and run here.
@@ -104,9 +114,7 @@ export class RemotePermissions {
   /** The requests an agent waits on, as its host listed them at `readAt` or later. */
   async handle(runId: string, stepId: string, rootId: string, agentId: string, requests: RemoteRequest[], readAt: number): Promise<void> {
     if (agentId !== rootId) this.subagents.set(agentId, rootId);
-    // Not listed any more: an id used again is a new request.
-    const listed = new Set(requests.map((request) => this.key(agentId, request)));
-    for (const key of [...this.handled]) if (key.startsWith(`${agentId}/`) && !listed.has(key) && !this.answering.has(key)) this.handled.delete(key);
+    this.listed(agentId, requests);
     // More at once than one attempt may raise: the last one read ends it.
     for (const request of requests.slice(0, HUMAN_REQUESTS_MAX + 1)) {
       const attempt = this.waiting(runId, stepId, agentId);
@@ -117,6 +125,14 @@ export class RemotePermissions {
       if (request.kind === "tool") await this.handleTool(runId, stepId, attempt, rootId, agentId, request, key);
       else await this.noteQuestion(runId, stepId, attempt, rootId, agentId, request);
     }
+  }
+
+  /** The requests an agent has open now. One that is not among them is over, and so is what was decided for it: an id used again is a new request. */
+  listed(agentId: string, requests: readonly RemoteRequest[]): void {
+    const open = new Set(requests.map((request) => this.key(agentId, request)));
+    const over = (key: string) => key.startsWith(`${agentId}/`) && !open.has(key) && !this.answering.has(key);
+    for (const key of [...this.handled]) if (over(key)) this.handled.delete(key);
+    for (const key of [...this.unconfirmed.keys()]) if (over(key)) this.unconfirmed.delete(key);
   }
 
   private key(agentId: string, request: RemoteRequest): string {
@@ -154,7 +170,7 @@ export class RemotePermissions {
     if (await this.tooMany(runId, stepId, attempt, rootId, response ? "policy" : "human")) return;
     if (!response) {
       const opened = await store.mutate(runId, (run) => {
-        const gate = engine.openRemotePermissionGate(run, { stepId, agentId, requestId: request.id, fingerprint: requestFingerprint(request), ...text, summary, details: text.details.slice(0, 20_000) }, now());
+        const gate = engine.openRemotePermissionGate(run, { stepId, agentId, requestId: request.id, fingerprint: requestFingerprint(request), ...text, summary, ...requestView(text.details, `on host "${attempt.host.serverId}"`) }, now());
         if (gate) engine.noteEvent(run, "permission_escalated", stepId, `${summary} (${applied.text}) → gate ${gate.id}`, now());
         return gate;
       });
@@ -167,8 +183,11 @@ export class RemotePermissions {
       if (answered !== "taken" && answered !== "unconfirmed") return void this.handled.delete(key);
       if (answered === "taken") this.confirmed(key);
       else this.keepUnconfirmed(key, response);
-      if (again) return;
       const allow = response.behavior === "allow";
+      if (again) {
+        await store.mutate(runId, (run) => engine.noteEvent(run, "permission_answer_repeated", stepId, `${summary}: ${allow ? "allowed" : "denied"} again, since the first answer was not confirmed and the request was still open`, now()));
+        return;
+      }
       const by = rule !== undefined ? `allowed once by permissions.remote.allow rule ${rule}` : `${allow ? "allowed" : "denied"} by ${applied.by}`;
       await store.mutate(runId, (run) => engine.noteEvent(run, allow ? "permission_authorized" : "permission_denied", stepId, `${summary}: ${by}${answered === "unconfirmed" ? UNCONFIRMED : ""}`, now()));
     } catch (error) {

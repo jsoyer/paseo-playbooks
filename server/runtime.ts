@@ -89,10 +89,10 @@ import { branchNameProblem } from "./branch-name";
 import { findPrompt, owedPrompt, type OwedPrompt } from "./remote-prompts";
 import { HostUnreachableError, lostConnection, neverSent, refusedByHost, StepHosts, withinDeadline } from "./step-hosts";
 import { hostText } from "./host-text";
-import { oneTimeRule, DENY_MESSAGE, describePermission, describeQuestion, policyText, type PermissionRequestLike } from "./permissions";
+import { appliedRemotePolicy, oneTimeRule, DENY_MESSAGE, describePermission, describeQuestion, policyText, remoteDenyMessage, type PermissionRequestLike } from "./permissions";
 import { labelled, listRemoteAgents } from "./remote-agents";
 import { RemoteDeciders } from "./remote-deciders";
-import { gateHost, RemotePermissions, type RemoteRequest } from "./remote-permissions";
+import { gateHost, RemotePermissions, requestView, type RemoteRequest } from "./remote-permissions";
 import { renderTemplate, templateRefs } from "../shared/vars";
 import { Backoff, describeRemovalError } from "./backoff";
 import { StaleSessions } from "./stale-sessions";
@@ -1567,7 +1567,7 @@ export class Runtime {
     if (this.permissionsHandled.has(key)) return;
     const owner = await this.permissionOwner(agent);
     if (!owner || this.permissionsHandled.has(key)) return;
-    if (this.isRemoteStepAgent(owner)) return this.onHostedPermission(owner.run, owner.stepId, agent.id, request);
+    if (this.store.hostedRuns().length > 0 && (await this.onHostedPermission(owner, agent, request))) return;
     this.permissionsHandled.add(key);
     const policy = owner.run.playbook.permissions?.onRequest ?? DEFAULT_PERMISSION_POLICY;
     const text = describePermission(request, `${owner.who} ${agent.id.slice(0, 8)}`);
@@ -1599,15 +1599,54 @@ export class Runtime {
     }
   }
 
-  /** Whether the agent a request counts for works on a step on another host, given as `permissionOwner` found it (a step's gate agents run here). */
-  private isRemoteStepAgent(owner: { run: Run; stepId: string; who: string }): boolean {
-    return owner.who.includes("step agent of ") && owner.run.steps[owner.stepId]?.attempts.at(-1)?.host !== undefined;
+  /**
+   * `onPermissionRequested` when the request counts for an agent on another host: false when it does not. This daemon saw the request, so
+   * either that host is this daemon under its id, or the agent is one that an agent there started here.
+   */
+  private async onHostedPermission(owner: { run: Run; stepId: string; who: string }, agent: { id: string; parentAgentId: string | null }, request: RemoteRequest): Promise<boolean> {
+    const { run, stepId } = owner;
+    const decider = run.gates.find((gate) => gate.remoteDecider && (gate.deciderAgentId === agent.id || gate.deciderAgentId === agent.parentAgentId));
+    const attempt = owner.who.includes("step agent of ") ? run.steps[stepId]?.attempts.at(-1) : undefined;
+    const host = attempt?.host ?? decider?.remoteDecider?.host;
+    if (!host) return false;
+    // Its own request leaves the gate to a human: whoever follows it sees that.
+    if (decider?.deciderAgentId === agent.id) return true;
+    // On an error, answered here: the request is on this daemon either way.
+    if (attempt && await this.hosts.isOwnDaemon(host.serverId).catch(() => false)) await this.remotePermissions.handle(run.id, stepId, attempt.agentId, agent.id, [request], Date.now());
+    else await this.answerHere(owner, agent.id, request);
+    return true;
   }
 
-  /** A host that is the plugin's own daemon under its id: its hooks fire for the step's agents too. They follow `permissions.remote` like any other. */
-  private async onHostedPermission(run: Run, stepId: string, agentId: string, request: RemoteRequest): Promise<void> {
-    const root = run.steps[stepId]?.attempts.at(-1)?.agentId;
-    if (root) await this.remotePermissions.handle(run.id, stepId, root, agentId, [request], Date.now());
+  /** The request of an agent of this daemon that an agent on another host started: answered here, by `permissions.remote`, since the chain starts on that machine. */
+  private async answerHere({ run, stepId, who }: { run: Run; stepId: string; who: string }, agentId: string, request: RemoteRequest): Promise<void> {
+    const key = `${agentId}/${request.id}`;
+    if (this.permissionsHandled.has(key)) return;
+    this.permissionsHandled.add(key);
+    const applied = appliedRemotePolicy(run.playbook.permissions);
+    const text = describePermission({ ...request, name: hostText(request.name, 100) }, `${who} ${agentId.slice(0, 8)}`);
+    const summary = hostText(text.summary);
+    try {
+      const rule = applied.policy === "escalate" ? oneTimeRule(request, applied.allow) : undefined;
+      if (applied.policy === "escalate" && rule === undefined) {
+        const opened = await this.store.mutate(run.id, (current) => {
+          const { details, partial } = requestView(text.details, "");
+          const gate = engine.openPermissionGate(current, { stepId, agentId, requestId: request.id, ...text, summary, details }, nowIso());
+          if (gate) Object.assign(gate.permission!, { here: true, ...(partial ? { partial } : {}) });
+          if (gate) engine.noteEvent(current, "permission_escalated", stepId, `${summary} (${applied.text}) → gate ${gate.id}`, nowIso());
+          return gate;
+        });
+        if (opened) await this.tick();
+        return;
+      }
+      const allow = applied.policy !== "deny";
+      await this.api().agents.ref(agentId).respondToPermission({ requestId: request.id, response: rule !== undefined ? { behavior: "allow", selectedActionId: "allow_once" } : allow ? { behavior: "allow" } : { behavior: "deny", message: remoteDenyMessage(applied.text) } });
+      await this.store.mutate(run.id, (current) => engine.noteEvent(current, allow ? "permission_authorized" : "permission_denied", stepId,
+        `${summary}: ${rule !== undefined ? `allowed once by permissions.remote.allow rule ${rule}` : `${allow ? "allowed" : "denied"} by ${applied.by}`}`, nowIso()));
+    } catch (error) {
+      // Not answered: a later sweep tries again.
+      this.permissionsHandled.delete(key);
+      console.error(`[playbooks] could not handle the permission request ${hostText(request.id, 100)} of agent ${agentId}:`, errorText(error));
+    }
   }
 
   /**
@@ -1680,7 +1719,8 @@ export class Runtime {
       for (const entry of listed.entries) {
         const snapshot = entry.agent as { id: string; parentAgentId?: string | null; archivedAt?: string | null; pendingPermissions?: Array<PermissionRequestLike & { kind: string }> };
         if (snapshot.archivedAt) continue;
-        for (const request of snapshot.pendingPermissions ?? []) await this.onPermissionRequested({ id: snapshot.id, parentAgentId: snapshot.parentAgentId ?? null }, request);
+        const parentAgentId = snapshot.parentAgentId ?? this.hostedParent((entry.agent as { labels?: Record<string, string> }).labels);
+        for (const request of snapshot.pendingPermissions ?? []) await this.onPermissionRequested({ id: snapshot.id, parentAgentId }, request);
       }
     }
     for (const run of this.store.list()) {
@@ -1696,6 +1736,12 @@ export class Runtime {
         if (!still) await this.onPermissionResolved(gate.permission.agentId, gate.permission.requestId, "the request no longer exists");
       }
     }
+  }
+
+  /** The agent on another host that started an agent of this daemon, when it works for a run: the list has it in a label only. */
+  private hostedParent(labels: Record<string, string> | undefined): string | null {
+    const parent = labels?.["paseo.parent-agent-id"];
+    return parent !== undefined && this.remoteOf(parent)?.host.serverId === labels?.["paseo.parent-server-id"] ? parent : null;
   }
 
   /** Open gates and asks across the runs (see overseer.ts). */
@@ -7294,6 +7340,7 @@ export class Runtime {
     const agent = (await this.hosts.api(host)).agents.ref(agentId);
     const snapshot = await agent.refresh();
     if (!snapshot || snapshot.agent.archivedAt) return { kind: "ended", turnEnd: "lost", text: null };
+    this.remotePermissions.listed(agentId, (snapshot.agent.pendingPermissions ?? []) as RemoteRequest[]);
     if (snapshot.agent.status === "running" || snapshot.agent.status === "initializing") working();
     const { status } = await agent.waitForFinish(REMOTE_WAIT_MS);
     if (status === "timeout") return { kind: "running" };

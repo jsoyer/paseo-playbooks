@@ -20,7 +20,12 @@ whether the host received it.
 - An answer counts once the host no longer lists the request. Reads that fail while the plugin checks that are made again. When
   the host still lists the request after some seconds, nothing is recorded as answered. When it cannot be asked at all, the
   decision is recorded with who took it and "sent, not confirmed by the host", since the agent may have acted on it; if the host
-  turns out to have the request still, the same answer is given again.
+  turns out to have the request still, the same answer is given again (`permission_answer_repeated`). One approval is worth one
+  request: as soon as a read shows that the request is gone, the answer is forgotten, and a later one that looks the same opens a new gate.
+- A gate shows a request whole, or up to 20000 characters: then it shows the start and the end, says how many characters are missing, and
+  offers `deny` only. A padded command could otherwise hide its end from the human who allows it. The request can still be
+  answered in the agent's conversation on its host. `authorize` reads no gate and is unchanged; `allow` rules are compared with the whole
+  command. (A gate of a local agent shows its details whole, whatever their length.)
 - An answer is for what was shown, not for an id: the host chooses the ids and may use one again. The gate keeps a fingerprint of
   the request (its name, title, description, input and detail). A request that no longer matches gets no answer: its gate closes
   and a new one shows what the agent asks for now. The same request raised again after its answer is a new one too. (For an
@@ -42,6 +47,8 @@ whether the host received it.
   host every 15 seconds, follows `paseo.parent-agent-id` up to 10 levels, and handles their requests in the same way: same
   policy (`permissions.remote`), gates on the same step, one answer each. Their gates close with the step agent's turn. No
   new field is stored: after a restart, a gate on a remote step that names another agent is a subagent's.
+- An agent on another host may start one on the plugin's own daemon. Its requests are raised and answered here, but by
+  `permissions.remote`, not by the local policy: the chain starts on another machine. Their gates are marked `permission.here`.
 - Questions, plans and mode changes stay with a human, as for a local agent. The manager is told once to have them
   answered on the host.
 

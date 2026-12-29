@@ -1179,7 +1179,9 @@ export const GateSchema = z.object({
   /** When it was escalated. */
   escalatedAt: z.string().nullable().default(null),
   /** A `permission` gate: the agent whose tool permission request it holds, and that request. Null on the other kinds. */
-  permission: z.object({ agentId: z.string(), requestId: z.string(), tool: z.string(), /** On another host: what the request asks for, since its host may use an id again. */ fingerprint: z.string().optional() }).nullable().optional(),
+  permission: z.object({ agentId: z.string(), requestId: z.string(), tool: z.string(), /** On another host: what the request asks for, since its host may use an id again. */ fingerprint: z.string().optional(),
+    /** The gate shows only the start and the end of the request: it can be refused, not allowed. */ partial: z.boolean().optional(),
+    /** The agent runs here, although the step agent it works for runs on another host. */ here: z.boolean().optional() }).nullable().optional(),
   /**
    * A `manager_question` gate (the Playbook Manager's open AskUserQuestion-style request; `permission` holds its agent and request):
    * the question, its options, and whether the panel can answer it (one single-choice question; several questions or a multi-select are answered in the manager's conversation).

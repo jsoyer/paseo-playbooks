@@ -190,7 +190,7 @@ tiers:
   above all for a run with no manager.
 - Its tool permission requests, and those of its own subagents there, follow `permissions.remote`, not the local policy, and are answered on its host. Unless you write
   `permissions: { remote: { on_request: authorize } }`, a human decides each one in a gate (or it is denied, when the local policy is
-  `deny`), so an unattended run needs that setting or a `mode` that does not ask. A gate whose host cannot be reached stays open. An attempt that raises more than 50 requests for a human fails. Questions and plans are answered by a human in the agent's conversation on its host.
+  `deny`), so an unattended run needs that setting or a `mode` that does not ask. A gate whose host cannot be reached stays open. One whose request is too long to be shown whole can only be denied; it is allowed on its host, in the agent's conversation. The same policy applies to an agent of this daemon that an agent there started. An attempt that raises more than 50 requests for a human fails. Questions and plans are answered by a human in the agent's conversation on its host.
 - An agent left there by a stop of the plugin, which no attempt knows, is archived when the step starts again or the run is recovered
   (`remote_agent_orphan` in the history).
 - The panel opens its conversation on its host, when the app is connected to that host.
