@@ -140,6 +140,19 @@ const MIN_RATIONALE = 20;
 /** How long a run back from a gate release goes before runs that never started (ADR 2026-11-24-deferred-releases-now-returning-first). */
 const RETURNING_FIRST_MS = 15 * 60_000;
 
+/** How long a host may take to say what an agent spent: the step's result waits for it. */
+const REMOTE_USAGE_MS = 15_000;
+
+/** The usage a host reports, without what is no amount. Null: it reports none. */
+function remoteReading(usage: unknown): (UsageReading & { totalCostUsd?: number }) | null {
+  if (typeof usage !== "object" || usage === null) return null;
+  const amounts = Object.fromEntries(["inputTokens", "cachedInputTokens", "outputTokens", "contextWindowUsedTokens", "totalCostUsd"].flatMap((key) => {
+    const value = (usage as Record<string, unknown>)[key];
+    return typeof value === "number" && value >= 0 && value <= Number.MAX_SAFE_INTEGER ? [[key, value]] : [];
+  }));
+  return Object.keys(amounts).length > 0 ? amounts : null;
+}
+
 /** A step could not start because rate limiting holds the run (ADR 2026-11-20-rate-limiting): not a failure, the plugin starts the step itself once the hold is lifted. */
 export class RateHeldError extends UserError {
   constructor(readonly hold: HoldVerdict) {
@@ -3407,6 +3420,11 @@ export class Runtime {
     return verdict;
   }
 
+  /** Whether a step of this run on another host can start while the quota of this daemon holds the others. */
+  private canStartElsewhere(run: Run, hold: HoldVerdict): boolean {
+    return hold.kind !== "steps" && hold.kind !== "playbooks" && run.playbook.steps.some((step) => run.steps[step.id]?.status === "ready" && stepHost(step));
+  }
+
   private canPaceFallback(run: Run, step: Step): boolean {
     return step.kind === "agent" && Boolean(step.role) && (step.paceOnHold ?? run.playbook.paceOnHold) === "fallback";
   }
@@ -3509,7 +3527,7 @@ export class Runtime {
 
   /** A run is admitted once an agent step of it has started, or its quota is reserved. */
   private rateAdmitted(run: Run): boolean {
-    return this.reservedQuota.has(`run:${run.id}`) || run.playbook.steps.some((step) => step.kind === "agent" && (run.steps[step.id]?.attempts.length ?? 0) > 0);
+    return this.reservedQuota.has(`run:${run.id}`) || run.playbook.steps.some((step) => step.kind === "agent" && !stepHost(step) && (run.steps[step.id]?.attempts.length ?? 0) > 0);
   }
 
   /**
@@ -3549,7 +3567,8 @@ export class Runtime {
     const demand = new Map<string, number>();
     for (const step of run.playbook.steps) {
       const status = run.steps[step.id]?.status;
-      if (step.kind !== "agent" || status === "completed" || status === "skipped") continue;
+      // A step on another host spends that host's quota: it is nowhere in the pacing of this daemon's.
+      if (step.kind !== "agent" || stepHost(step) || status === "completed" || status === "skipped") continue;
       const provider = this.stepProvider(run, step.id);
       demand.set(provider, (demand.get(provider) ?? 0) + 1);
     }
@@ -3562,7 +3581,7 @@ export class Runtime {
     const now = Date.now();
     for (const step of run.playbook.steps) {
       const state = run.steps[step.id];
-      if (step.kind !== "agent" || state?.status === "completed" || state?.status === "skipped") continue;
+      if (step.kind !== "agent" || stepHost(step) || state?.status === "completed" || state?.status === "skipped") continue;
       const open = state?.status === "running" ? state.attempts.findLast((attempt) => !attempt.endedAt) : undefined;
       const provider = this.stepProvider(run, step.id);
       const list = out.get(provider) ?? [];
@@ -3616,7 +3635,7 @@ export class Runtime {
    */
   private paceFit(run: Run, ctx: PlanContext): HoldVerdict | null {
     // A fallback admits one step. Its running attempt does not waive pacing for the rest of the run.
-    if (Object.values(run.steps).some((state) => state.status === "running" && state.attempts.at(-1)?.agents[0]?.why !== "pace_fallback")) return null;
+    if (Object.values(run.steps).some((state) => state.status === "running" && !state.attempts.at(-1)?.host && state.attempts.at(-1)?.agents[0]?.why !== "pace_fallback")) return null;
     const runs = this.store.list();
     const admitted: AdmittedRun[] = [];
     for (const other of runs) {
@@ -3738,6 +3757,7 @@ export class Runtime {
         for (const step of run.playbook.steps) {
           if (step.kind !== "agent") continue;
           for (const attempt of run.steps[step.id]?.attempts ?? []) {
+            if (attempt.host) continue;
             const started = Date.parse(attempt.startedAt);
             const ended = attempt.endedAt ? Date.parse(attempt.endedAt) : after.at;
             const attemptProvider = attempt.target ? attempt.target.split("/")[0]! : this.stepProvider(run, step.id);
@@ -4051,6 +4071,7 @@ export class Runtime {
           // Held by rate limiting: the step stays ready and the plugin starts it when the hold is lifted.
           if (error instanceof RateHeldError) {
             if ((error.hold.kind === "pace" || error.hold.kind === "headroom") && run.playbook.steps.some((step) => run.steps[step.id]?.status === "ready" && this.canPaceFallback(run, step))) continue;
+            if (this.canStartElsewhere(run, error.hold)) continue;
             break;
           }
           if (error instanceof SharedCheckoutError) {
@@ -4196,6 +4217,7 @@ export class Runtime {
             }
             if (error instanceof RateHeldError) {
               if ((error.hold.kind === "pace" || error.hold.kind === "headroom") && run.playbook.steps.some((step) => run.steps[step.id]?.status === "ready" && this.canPaceFallback(run, step))) continue;
+              if (this.canStartElsewhere(run, error.hold)) continue;
               break;
             }
             const current = this.store.get(runId);
@@ -6224,7 +6246,7 @@ export class Runtime {
       }
       const chosen = model ?? run.steps[stepId]?.nextModel ?? this.routedStepModel(run, step);
       const start: PaceStart = { stepId, pinned: chosen !== undefined };
-      const held = await this.rateCheck(run, startKey, true, start);
+      const held = await this.rateCheck(run, startKey, !stepHost(step), start);
       if (held) throw new RateHeldError(held);
       return await this.startStepNow(managerId, run, step, brief, chosen, start.fallback);
     } finally {
@@ -6927,6 +6949,8 @@ export class Runtime {
     await this.remotePermissions.closeGates(runId, stepId, agentId, "the agent's turn ended");
     const result = turnEnd === "completed" ? parseRemoteResult(text) : null;
     const assessed = result?.ok ? await this.assessRemoteResult(runId, stepId, agentId, result) : null;
+    if (!this.remoteAttempt(runId, stepId, agentId)) return;
+    if (turnEnd !== "lost") await this.recordRemoteUsage(runId, stepId, agentId);
     if (!this.remoteAttempt(runId, stepId, agentId)) return;
     if (this.promptedSince(agentId, sent)) return this.watchRemoteStep(runId, stepId, agentId);
     await this.recordRemoteEnd(agentId, async () => {
@@ -9174,6 +9198,50 @@ export class Runtime {
       });
     } catch (error) {
       console.error(`[playbooks] could not record usage of ${agentId}:`, errorText(error));
+    }
+  }
+
+  /** `recordUsage` for the agent of a step on another host, whose turn end is no event here. Marked with the host: it is that host's quota. */
+  private async recordRemoteUsage(runId: string, stepId: string, agentId: string): Promise<void> {
+    const attempt = this.remoteAttempt(runId, stepId, agentId);
+    if (!attempt) return;
+    const { host, n } = attempt;
+    try {
+      const read = this.hosts.api(host).then((api) => api.agents.ref(agentId).refresh());
+      const agent = (await withinDeadline(read, REMOTE_USAGE_MS, host.serverId, "say what its agent spent"))?.agent;
+      const reading = remoteReading(agent?.lastUsage);
+      if (!agent || !reading) return;
+      const run = this.store.get(runId)!;
+      const role = engine.stepDef(run, stepId).role ?? null;
+      const name = (value: unknown) => (typeof value === "string" && value ? hostText(value, 200) : null);
+      const [provider, model] = [name(agent.provider), name(agent.model)];
+      const delta = await this.usageLedger.record(agentId, { title: name(agent.title) ?? "", kind: "step", role, model: [provider, model].filter(Boolean).join("/") || null, runId, host: host.serverId }, reading);
+      void this.usageLog.append({
+        v: 1,
+        ts: nowIso(),
+        agentId,
+        host: host.serverId,
+        turnSeq: await this.usageLedger.turnsOf(agentId),
+        runId,
+        playbook: run.playbook.id,
+        step: stepId,
+        attempt: n,
+        role,
+        tier: attempt.tier ?? null,
+        provider,
+        model,
+        kind: "step",
+        delta: { input: delta.inputTokens ?? 0, cacheRead: delta.cachedInputTokens ?? 0, cacheWrite: null, output: delta.outputTokens ?? 0 },
+        contextUsed: delta.contextWindowUsedTokens ?? 0,
+        costUsd: delta.costUsd,
+        retry: attempt.retry ?? null,
+      });
+      await this.store.mutate(runId, (current) => {
+        const last = current.steps[stepId]?.attempts.find((candidate) => candidate.n === n);
+        if (last) last.usage = addUsage(last.usage, delta);
+      });
+    } catch (error) {
+      console.error(`[playbooks] could not record usage of ${agentId} on its host:`, hostText(errorText(error)));
     }
   }
 

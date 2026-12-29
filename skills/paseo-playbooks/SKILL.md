@@ -195,7 +195,9 @@ tiers:
 - It may run at the same time as an editing step on another host, or as a local one. If its `serverId` is the plugin's own daemon, the
   two do not run together: the second waits, and the plugin starts it by itself once the first has ended.
 - A model override (`start_step`, `nudge_step`, `restart_run`) keeps the host. Another tier brings its own host, or none.
-- Provider fallback and agent reuse do not apply, and its tokens are not counted.
+- Provider fallback and agent reuse do not apply.
+- Its tokens are counted, marked with its host. The local quota neither holds the step nor counts what it spends; the limits of
+  running steps and playbooks (`rate_limits`) still count it.
 
 Refused when the playbook loads: a `host` in an inline `agent` block, in a tier with several targets or in `providers.fallback`; and a
 step with a `host` in a playbook with `isolation: { mode: worktree }` or a singleton, with a `readonly` role, after a plan review, with

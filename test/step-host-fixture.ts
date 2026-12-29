@@ -39,13 +39,13 @@ type Item = { item: { type: string; text: string } };
 type Status = "idle" | "error" | "permission" | "timeout";
 export interface PermissionRequest { id: string; name: string; kind: string; input?: unknown }
 export interface PermissionAnswer { agentId: string; requestId: string; behavior: string; message?: string }
-interface FakeAgent { labels: Record<string, string>; pending: PermissionRequest[]; id: string; options?: Record<string, unknown>; status: string; archivedAt: string | null; entries: Item[]; sent: string[]; reloads: number; finish: Array<(status: Status) => void>; ended: Status[] }
+interface FakeAgent { usage?: Record<string, number>; labels: Record<string, string>; pending: PermissionRequest[]; id: string; options?: Record<string, unknown>; status: string; archivedAt: string | null; entries: Item[]; sent: string[]; reloads: number; finish: Array<(status: Status) => void>; ended: Status[] }
 
 /** One daemon. A turn runs from `send` until the test ends it with `end`. */
 export function fakeDaemon(name: string) {
   const agents = new Map<string, FakeAgent>();
   /** `dropAnswers`: permission answers are sent and never arrive, as on a link that just died. `ignoreStops`: a host too slow to stop its agent yet. */
-  const state = { pageEntries: 0, pageSize: 200, down: null as string | null, openError: null as string | null, dropAnswers: false, ignoreStops: false, originUrl: null as string | null, onRefresh: null as (() => Promise<void>) | null, /** Before a conversation is read. */ onTimeline: null as (() => Promise<void>) | null };
+  const state = { /** What `providers.listUsage` gives; null: it cannot be read. */ usage: { providers: [] } as unknown, pageEntries: 0, pageSize: 200, down: null as string | null, openError: null as string | null, dropAnswers: false, ignoreStops: false, originUrl: null as string | null, onRefresh: null as (() => Promise<void>) | null, /** Before a conversation is read. */ onTimeline: null as (() => Promise<void>) | null };
   const answers: PermissionAnswer[] = [];
   const opened: unknown[] = [];
   const guard = () => {
@@ -56,7 +56,7 @@ export function fakeDaemon(name: string) {
     agents.set(id, agent);
     return agent;
   };
-  const snapshot = (agent: FakeAgent) => ({ id: agent.id, status: agent.status, archivedAt: agent.archivedAt, provider: "claude", model: null, workspaceId: "ws", labels: agent.labels, pendingPermissions: [...agent.pending] });
+  const snapshot = (agent: FakeAgent) => ({ id: agent.id, status: agent.status, archivedAt: agent.archivedAt, provider: "claude", model: null, workspaceId: "ws", labels: agent.labels, ...(agent.usage ? { lastUsage: agent.usage } : {}), pendingPermissions: [...agent.pending] });
   /** The agents of the project, one page at a time, as the SDK lists them: archived ones only when asked for. */
   const list = vi.fn(async (input: { filter?: { labels?: Record<string, string>; includeArchived?: boolean }; page?: { limit: number; cursor?: string } } = {}) => {
     guard();
@@ -139,6 +139,11 @@ export function fakeDaemon(name: string) {
       },
     },
     providers: {
+      listUsage: vi.fn(async () => {
+        guard();
+        if (state.usage === null) throw new Error("no usage");
+        return state.usage;
+      }),
       listModes: async () => ({ modes: [{ id: "bypassPermissions" }] }),
       listModels: async (provider: string) => ({ provider, models: [{ id: name === "remote" ? "remote-only" : "local-only" }] }),
     },
@@ -230,6 +235,7 @@ function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
     agents: { ...daemon.api.agents, ref, list: async (input: Parameters<typeof daemon.list>[0]) => (check(), daemon.list(input)) },
     workspaces: { ...workspaces, open: async (input: unknown) => (check(), { ...(await workspaces.open(input)), agents: { create } }) },
     providers: {
+      listUsage: async () => (check(), providers.listUsage()),
       listModes: async () => (check(), providers.listModes()),
       listModels: async (provider: string) => (check(), providers.listModels(provider)),
     },
@@ -242,7 +248,7 @@ function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
   return { api, cut: () => drop(connectionLost), restore };
 }
 
-export async function setup(options: { source?: string; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; /** How long a host may stay out of reach. */ giveUpMs?: number; startPausesMs?: number[]; /** How long the creation of a remote agent may take. */ createMs?: number; reachable?: boolean; /** Why the plugin cannot list its hosts. */ hostsError?: string; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
+export async function setup(options: { source?: string; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; /** How long a host may stay out of reach. */ giveUpMs?: number; startPausesMs?: number[]; /** How long the creation of a remote agent may take. */ createMs?: number; reachable?: boolean; /** What the plugin's own daemon reports as provider usage. */ usage?: unknown; /** Why the plugin cannot list its hosts. */ hostsError?: string; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "step-host-run-"));
   temps.push(dir);
   const git = async (cwd: string, ...args: string[]) => void (await promisify(execFile)("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd }));
@@ -271,6 +277,7 @@ export async function setup(options: { source?: string; autoStart?: boolean; /**
   const local = fakeDaemon("local");
   const remote = fakeDaemon("remote");
   local.add("m");
+  if (options.usage !== undefined) local.state.usage = options.usage;
   const listHosts = vi.fn(async () => {
     if (options.hostsError) throw new Error(options.hostsError);
     return { self: { serverId: "srv_local" }, hosts: [] };

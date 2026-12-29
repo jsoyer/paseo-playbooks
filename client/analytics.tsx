@@ -403,7 +403,7 @@ function TopAgents(props: { theme: Theme; rows: AgentRow[] }) {
               </Text>
             </View>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {[row.kind, row.role ? t("analytics.agent.role", { role: row.role }) : null, row.model, row.agentId.slice(0, 8)].filter(Boolean).join(" · ")}
+              {[row.kind, row.role ? t("analytics.agent.role", { role: row.role }) : null, row.host && row.model ? `${row.model} on ${row.host}` : row.model, row.agentId.slice(0, 8)].filter(Boolean).join(" · ")}
             </Text>
           </View>
         ))}
