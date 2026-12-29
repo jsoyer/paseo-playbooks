@@ -3508,7 +3508,7 @@ export class Runtime {
         }
         const effects = await this.store.mutate(listed.id, (current) => {
           if (!isActive(current) || isPaused(current)) return null;
-          return engine.releaseDelayed(current, nowIso()).effects;
+          return this.withStops(current, engine.releaseDelayed(current, nowIso()).effects);
         });
         if (effects) {
           await this.applyEffects(listed.id, effects);
@@ -4503,7 +4503,7 @@ export class Runtime {
       effects = await this.store.mutate(runId, (current) => {
         const live = current.steps[stepId];
         if (live?.status !== "reported" || live.attempts.at(-1)?.n !== attempt.n || isPaused(current)) return null;
-        const done = engine.completeStep(current, stepId, input);
+        const done = this.withStops(current, engine.completeStep(current, stepId, input));
         // A run that ends on this report says why: the step's own text, not only that it ended.
         if (current.status === "failed" && current.failure && report.summary && !current.failure.includes(report.summary)) current.failure = `${current.failure}: ${report.summary.slice(0, 500)}`;
         return done;
@@ -6037,7 +6037,7 @@ export class Runtime {
       let effects: engine.Effects;
       try {
         effects = await this.store.mutate(runId, (current) =>
-          engine.completeStep(current, step.id, { outcome: report.outcome, summary: report.summary, outputs: report.outputs, now: nowIso() }),
+          this.withStops(current, engine.completeStep(current, step.id, { outcome: report.outcome, summary: report.summary, outputs: report.outputs, now: nowIso() })),
         );
       } catch (error) {
         // Left reported: the manager decides with complete_step.
@@ -7160,12 +7160,17 @@ export class Runtime {
   }
 
   /**
-   * Has an agent on another host stop its turn, or be archived. Returns once that is written in the run, so a restart does not forget
+   * Has an agent on another host stop its turn, or be archived. Returns once that is written in the run (`planRemoteStop` may have done it), so a restart does not forget
    * it; the host is asked beside the run, which must not wait for it. False: it could not be written, and only this process knows.
    */
   private async stopRemoteAgent(agentId: string, { host, runId }: { host: StepHost; runId: string }, archive: boolean): Promise<boolean> {
     if (isUnstartedAttempt(agentId) || this.archivedRemote.has(agentId) || !this.store.get(runId)) return true;
     this.withdrawnStops.delete(agentId);
+    const planned = this.store.get(runId)!.remoteStops?.find((entry) => entry.agentId === agentId);
+    if (planned && (planned.archive || !archive)) {
+      this.tryRemoteStop(runId, { ...planned });
+      return true;
+    }
     let stop: RemoteStop = { agentId, host, archive, since: nowIso() };
     let saved = true;
     await this.store.mutate(runId, (run) => void (stop = this.planRemoteStop(run, agentId, host, archive) ?? stop)).catch((error: unknown) => {
@@ -7176,7 +7181,22 @@ export class Runtime {
     return saved;
   }
 
-  /** The stops of a cancellation, for `planRemoteStop`: of the agents it ends, of those before them on the same attempt, and of the deciders of the gates it closes. */
+  /** For the write that gives `effects`: what the agents on other hosts then have to do is saved in it, and `applyEffects` asks for it. */
+  private withStops<T extends engine.Effects>(run: Run, effects: T): T {
+    if (run.version === HOSTED_RUN_VERSION) this.planStops(run, effects);
+    return effects;
+  }
+
+  private planStops(run: Run, { cancelAgents, archiveAgents }: engine.Effects): Array<RemoteStop | null> {
+    const ended = new Set([...cancelAgents, ...archiveAgents]);
+    const hosted = [
+      ...Object.values(run.steps).flatMap((state) => state.attempts.flatMap(({ agentId, host }) => (host ? [{ agentId, host }] : []))),
+      ...run.gates.flatMap(({ deciderAgentId, remoteDecider }) => (deciderAgentId && remoteDecider ? [{ agentId: deciderAgentId, host: remoteDecider.host }] : [])),
+    ];
+    return hosted.filter(({ agentId }) => ended.has(agentId)).map(({ agentId, host }) => this.planRemoteStop(run, agentId, host, archiveAgents.includes(agentId)));
+  }
+
+  /** The stops of a cancellation: of the agents it ends, of those before them on the same attempt, and of the deciders of the gates it closes. */
   private stopsOfCancel(run: Run, effects: engine.Effects, openGates: ReadonlySet<string>): RemoteStop[] {
     const ended = new Set([...effects.cancelAgents, ...effects.archiveAgents]);
     const attempts = Object.values(run.steps).flatMap((state) => {
@@ -7184,7 +7204,7 @@ export class Runtime {
       return attempt?.host && ended.has(attempt.agentId) ? [{ ...attempt, host: attempt.host }] : [];
     });
     return [
-      ...attempts.map(({ agentId, host }) => this.planRemoteStop(run, agentId, host, effects.archiveAgents.includes(agentId))),
+      ...this.planStops(run, effects),
       ...attempts.flatMap(({ agentId, agents, host }) => agents.filter((agent) => agent.agentId !== agentId).map((agent) => this.planRemoteStop(run, agent.agentId, host, true))),
       ...run.gates.flatMap((gate) => (gate.remoteDecider && gate.deciderAgentId && gate.status !== "pending" && openGates.has(gate.id) && !this.stoppedDeciders.has(deciderKey(gate))
         ? [this.planRemoteStop(run, gate.deciderAgentId, gate.remoteDecider.host, true)] : [])),
@@ -7861,7 +7881,7 @@ export class Runtime {
       const args: Parameters<typeof engine.completeStep>[2] = { outcome: input.outcome, now: nowIso() };
       if (input.summary !== undefined) args.summary = input.summary;
       if (input.outputs !== undefined) args.outputs = input.outputs;
-      return engine.completeStep(current, stepId, args);
+      return this.withStops(current, engine.completeStep(current, stepId, args));
     });
     if (settles) await this.enqueue(run.id, await this.applySettle(run.id, stepId, settleValue));
     await this.applyEffects(run.id, effects);
@@ -7887,7 +7907,9 @@ export class Runtime {
     if (asked && hosted?.status === "pending" && gateHost(asked, hosted)) return this.remotePermissions.decide(runId, gateId, decision, managerId);
     const result = await this.store.mutate(runId, (current) => {
       if (managerId && current.managerAgentId !== managerId) throw new UserError("Manager changed during gate decision.");
-      return engine.decideGate(current, gateId, decision);
+      const decided = engine.decideGate(current, gateId, decision);
+      this.withStops(current, decided.effects);
+      return decided;
     });
     if (result.gate.kind === "permission" || result.gate.kind === "manager_question") {
       // Not a step's decision: the agent that asked gets the answer and goes on. The manager is not woken.
@@ -8581,7 +8603,7 @@ export class Runtime {
   }
 
   private async failRun(runId: string, reason: string): Promise<void> {
-    const effects = await this.store.mutate(runId, (current) => engine.failRun(current, reason, nowIso()));
+    const effects = await this.store.mutate(runId, (current) => this.withStops(current, engine.failRun(current, reason, nowIso())));
     await this.applyEffects(runId, effects);
     await this.admitQueued(runId);
   }
@@ -8749,6 +8771,7 @@ export class Runtime {
     const oldAgent = attempt.agentId;
     await this.replaceAttemptAgent(runId, stepId, attempt, agent.id, current => {
       this.unchangedAttempt(current, stepId, attempt, ["running", "reported"]);
+      this.planRemoteStop(current, oldAgent, host, true);
       engine.moveAttempt(current, stepId, { agentId: agent.id, target: config.provider ?? "", now: nowIso() });
       const handover = `A previous agent of this attempt (agent ${oldAgent}, on ${attempt.target || "another model"}) stopped before reporting; you take over on ${config.provider}. Check what it already did (git log, git status, the PRs) before redoing work.`;
       this.owe(runId, stepId, engine.currentAttempt(current, stepId)!, [attempt.prompt, handover, message.trim() ? `Message from the Playbook Manager:\n${message.trim()}` : "", REMOTE_RESULT_RULE].filter(Boolean).join("\n\n"));
@@ -9331,7 +9354,7 @@ export class Runtime {
     if (engine.defaultTransition(engine.stepDef(run, stepId), report.outcome).kind !== "ask") return null;
     let effects: engine.Effects;
     try {
-      effects = await this.store.mutate(runId, (current) => engine.completeStep(current, stepId, { outcome: report.outcome, summary: report.summary, now: nowIso() }));
+      effects = await this.store.mutate(runId, (current) => this.withStops(current, engine.completeStep(current, stepId, { outcome: report.outcome, summary: report.summary, now: nowIso() })));
     } catch {
       return null;
     }
@@ -9437,7 +9460,7 @@ export class Runtime {
         const live = current.steps[stepId];
         if (live?.status !== "reported" || live.attempts.at(-1)?.n !== attempt.n || isPaused(current)) return null;
         if (engine.autoCompleteBlocker(current, stepId, input) !== null) return null;
-        return engine.completeStep(current, stepId, input);
+        return this.withStops(current, engine.completeStep(current, stepId, input));
       });
     } catch (error) {
       console.error(`[playbooks] could not auto-complete step "${stepId}" of ${runId}:`, errorText(error));
@@ -9704,6 +9727,7 @@ export class Runtime {
     }
     const moved = await this.replaceAttemptAgent(runId, stepId, attempt, agent.id, (current) => {
       this.unchangedAttempt(current, stepId, attempt, ["running"]);
+      this.planRemoteStop(current, agentId, host, true);
       engine.failOverHostedAttempt(current, stepId, { serverId: host.serverId, target: exhausted, agentId: agent.id, newTarget: config.provider, now: nowIso(), reason: why, resumed: resuming });
       const handover = `A previous agent of this attempt (agent ${agentId}, on ${exhausted}) ran out of tokens; you take over on ${config.provider}. Check what it already did (git log, git status, the PRs) before redoing work.`;
       this.owe(runId, stepId, engine.currentAttempt(current, stepId)!, [attempt.prompt, handover, REMOTE_RESULT_RULE].join("\n\n"));
