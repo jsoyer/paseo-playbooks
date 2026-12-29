@@ -45,7 +45,7 @@ interface FakeAgent { labels: Record<string, string>; pending: PermissionRequest
 export function fakeDaemon(name: string) {
   const agents = new Map<string, FakeAgent>();
   /** `dropAnswers`: permission answers are sent and never arrive, as on a link that just died. `ignoreStops`: a host too slow to stop its agent yet. */
-  const state = { pageSize: 200, down: null as string | null, openError: null as string | null, dropAnswers: false, ignoreStops: false, originUrl: null as string | null, onRefresh: null as (() => Promise<void>) | null, /** Before a conversation is read. */ onTimeline: null as (() => Promise<void>) | null };
+  const state = { pageEntries: 0, pageSize: 200, down: null as string | null, openError: null as string | null, dropAnswers: false, ignoreStops: false, originUrl: null as string | null, onRefresh: null as (() => Promise<void>) | null, /** Before a conversation is read. */ onTimeline: null as (() => Promise<void>) | null };
   const answers: PermissionAnswer[] = [];
   const opened: unknown[] = [];
   const guard = () => {
@@ -109,7 +109,15 @@ export function fakeDaemon(name: string) {
       if (state.ignoreStops) return;
       agents.get(id)!.archivedAt = "now";
     },
-    timeline: { refetch: async (_options?: unknown) => (await state.onTimeline?.(), guard(), { entries: agents.get(id)!.entries, hasOlder: false, startCursor: null }) },
+    timeline: { refetch: async (options: { direction?: string; cursor?: { seq: number }; limit?: number } = {}) => {
+      await state.onTimeline?.();
+      guard();
+      const { entries } = agents.get(id)!;
+      // As a host from before `wholeTurns`, when `pageEntries` is set: a page is a number of entries, whatever turn they belong to.
+      const to = options.direction === "before" ? options.cursor!.seq : entries.length;
+      const from = state.pageEntries ? Math.max(0, to - state.pageEntries) : 0;
+      return { entries: entries.slice(from, to), hasOlder: from > 0, startCursor: from > 0 ? { epoch: "e", seq: from } : null };
+    } },
   });
   const create = vi.fn(async (options: Record<string, unknown>) => {
     guard();
@@ -188,7 +196,7 @@ function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
       send: async (text: string) => (check(), agent.send(text)),
       reload: async () => (check(), agent.reload()),
       archive: async () => (check(), agent.archive()),
-      timeline: { refetch: async (options?: unknown) => (check(), agent.timeline.refetch(options)) },
+      timeline: { refetch: async (options?: unknown) => (check(), agent.timeline.refetch(options as never)) },
       respondToPermission: async (answer: Parameters<typeof agent.respondToPermission>[0]) => {
         if (broken) throw new Error("Transport not connected (status: disconnected)");
         return agent.respondToPermission(answer);

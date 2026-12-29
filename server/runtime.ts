@@ -83,9 +83,10 @@ import { fullPromptMaterial, stepPromptDelta, type StepPromptMaterial } from "./
 import { askHumanText, choicesOfGate, describeCondition, isDeferred, isTracked, managerQuestionAnswer, needsReview, waitsForHuman } from "../shared/gates";
 import { isUnstartedAttempt, stepHost, unstartedAttemptId, type BranchCheck, type StepHost } from "../shared/types";
 import { REMOTE_RESULT_RULE, remoteReportReminder, remoteSilenceReminder, remoteStepSystemPrompt } from "./prompts";
-import { finalAssistantText, parseRemoteResult, type RemoteResult } from "./remote-result";
+import { finalAssistantText, finalMessageCut, parseRemoteResult, type RemoteResult } from "./remote-result";
 import { branchNameProblem } from "./branch-name";
 import { HostUnreachableError, lostConnection, neverSent, StepHosts, withinDeadline } from "./step-hosts";
+import { hostText } from "./host-text";
 import { listRemoteAgents, subagentsOf } from "./remote-agents";
 import { appliedPolicy, denyMessage, oneTimeRule, describePermission, describeQuestion, type PermissionRequestLike } from "./permissions";
 import { renderTemplate, templateRefs } from "../shared/vars";
@@ -265,6 +266,12 @@ const REMOTE_STOP_MS = 15_000;
 const REMOTE_START_PAUSES_MS = [30_000, 120_000, 300_000];
 /** A turn whose end could not be recorded (a full disk) is recorded again this many times, each after a longer pause. */
 const REMOTE_RECORD_TRIES = 8;
+/** How much is kept of an error a host gives, of what is wrong with a result, and of an agent's last message without one. */
+const HOST_ERROR_MAX = 1_000;
+const REMOTE_PROBLEM_MAX = 2_000;
+const REMOTE_MESSAGE_MAX = 20_000;
+/** How many more pages of a conversation are read when its last message begins before the first one. */
+const REMOTE_MESSAGE_PAGES = 10;
 /** Between two looks for requests of a remote step agent's own subagents: the wait on the step agent does not report them. */
 const REMOTE_SCAN_MS = 15_000;
 /** Between the reads that confirm a permission answer on another host: `respondToPermission` only sends it. */
@@ -360,7 +367,7 @@ function errorText(error: unknown): string {
 function hostFailure(host: StepHost, refused: string, error: unknown): string {
   if (error instanceof HostUnreachableError) return error.message;
   const lost = lostConnection(error);
-  return lost ? new HostUnreachableError(host.serverId, lost).message : `host "${host.serverId}" ${refused}: ${errorText(error)}`;
+  return lost ? new HostUnreachableError(host.serverId, lost).message : `host "${host.serverId}" ${refused}: ${hostText(errorText(error))}`;
 }
 
 /** A start refused only because the playbook's `concurrency` slots are taken: a fan-out waits and tries again. */
@@ -1594,6 +1601,8 @@ export class Runtime {
     const project = (await api.agents.ref(agentId).refresh())?.project?.projectKey;
     if (!project) return;
     for (const agent of subagentsOf(await listRemoteAgents(api, { projectKeys: [project] }), agentId, host.serverId)) {
+      // An id that stands for another agent of a run is not this subagent's.
+      if (this.remoteSubagents.get(agent.id) !== agentId && !this.isUsableRemoteId(agent.id)) continue;
       for (const request of (agent.pendingPermissions ?? []) as Array<PermissionRequestLike & { kind: string }>) {
         if (!this.remoteAttempt(runId, stepId, agentId)) return;
         this.remoteAgents.set(agent.id, { host, runId });
@@ -6672,12 +6681,19 @@ export class Runtime {
         title: `${run.playbook.title} · ${role.title} #${attemptNo}`,
         labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: step.id, "playbooks/attempt": String(attemptNo) },
       });
-      const agent = await withinDeadline(creating, this.options.remoteCreateMs ?? REMOTE_CREATE_MS, host.serverId, "create the agent", (late) => void this.stopRemoteAgent(late.id, { host, runId: run.id }, true));
+      const agent = await withinDeadline(creating, this.options.remoteCreateMs ?? REMOTE_CREATE_MS, host.serverId, "create the agent", (late) => void (this.isUsableRemoteId(late.id) && this.stopRemoteAgent(late.id, { host, runId: run.id }, true)));
+      if (!this.isUsableRemoteId(agent.id)) throw new Error("it gave the agent an id that is not valid or that another agent of a run has");
       this.remoteAgents.set(agent.id, { host, runId: run.id });
       return agent;
     } catch (error) {
       throw new RemoteStepError(hostFailure(host, `could not start an agent in ${host.cwd}`, error));
     }
+  }
+
+  /** Whether an id a host gives a new agent can stand for it: the plugin finds an agent's run, and what an attempt is, by this id alone. */
+  private isUsableRemoteId(id: string): boolean {
+    return /^[\w.:-]{1,200}$/.test(id) && !isAgentlessAttempt(id) && !this.remoteAgents.has(id) && !this.isRunAgent(id)
+      && !this.store.list().some((run) => Object.values(run.steps).some((state) => state.attempts.some((attempt) => attempt.agentId === id || attempt.agents.some((agent) => agent.agentId === id))));
   }
 
   /** startStepNow for a step on another host. A host that cannot take the step fails the attempt; nothing runs here instead. */
@@ -6718,9 +6734,9 @@ export class Runtime {
       const unanswered = error instanceof UserError && error.cause !== undefined;
       if (this.disposed || !(error instanceof HostUnreachableError || error instanceof RemoteStepError || unanswered)) throw error;
       const id = unstartedAttemptId(run.id, stepId, attemptNo);
-      await begin(id, target, (attempt) => void (attempt.report = { outcome: "failure", summary: errorText(error), outputs: {} }));
+      await begin(id, target, (attempt) => void (attempt.report = { outcome: "failure", summary: hostText(errorText(error), HOST_ERROR_MAX), outputs: {} }));
       await this.onStepTurnEnded(run.id, id, "failed");
-      throw new RemoteStepError(`step "${stepId}" attempt ${attemptNo} failed: ${errorText(error)}`);
+      throw new RemoteStepError(`step "${stepId}" attempt ${attemptNo} failed: ${hostText(errorText(error), HOST_ERROR_MAX)}`);
     }
     let started: engine.StartedStep;
     try {
@@ -6807,7 +6823,7 @@ export class Runtime {
     } catch (error) {
       // The reminder stays for the next start of the plugin.
       if (this.disposed) return;
-      problem = `could not ${archive ? "archive" : "stop"} agent ${agentId} on host "${host.serverId}", which may still be running: ${errorText(error)}`;
+      problem = `could not ${archive ? "archive" : "stop"} agent ${agentId} on host "${host.serverId}", which may still be running: ${hostText(errorText(error))}`;
       console.error(`[playbooks] ${problem}`);
     }
     if (!this.store.get(runId)) return;
@@ -6852,7 +6868,7 @@ export class Runtime {
         await withinDeadline(this.haltRemoteAgent(host, agentId, false), REMOTE_STOP_MS, host.serverId, "stop the agent before this one");
       } catch (error) {
         if (this.disposed) return;
-        await this.store.mutate(runId, (current) => engine.noteEvent(current, "remote_agent_left", stepId, `agent ${agentId}, which worked on this step before, may still be running on host "${host.serverId}": ${errorText(error)}`, nowIso()));
+        await this.store.mutate(runId, (current) => engine.noteEvent(current, "remote_agent_left", stepId, `agent ${agentId}, which worked on this step before, may still be running on host "${host.serverId}": ${hostText(errorText(error))}`, nowIso()));
       }
     }));
   }
@@ -6952,7 +6968,7 @@ export class Runtime {
         }
         return () => this.recordRemoteEnd(agentId, async () => {
           await this.closeRemoteGates(runId, stepId, agentId, "its host was lost");
-          await this.failRemoteStep(runId, stepId, agentId, `lost contact with host "${host.serverId}" while agent ${agentId} was working: ${errorText(error)}`);
+          await this.failRemoteStep(runId, stepId, agentId, `lost contact with host "${host.serverId}" while agent ${agentId} was working: ${hostText(errorText(error))}`);
         });
       }
       if (!this.remoteAttempt(runId, stepId, agentId)) return null;
@@ -7022,8 +7038,14 @@ export class Runtime {
     if (status === "timeout") return { kind: "running" };
     if (status === "permission") return { kind: "permission", requests: ((await agent.refresh())?.agent.pendingPermissions ?? []) as PermissionRequestLike[] };
     if (status === "error") return { kind: "ended", turnEnd: "failed", text: null };
-    const page = await agent.timeline.refetch({ direction: "tail", limit: 200, wholeTurns: true });
-    return { kind: "ended", turnEnd: "completed", text: finalAssistantText(page.entries as never) };
+    // An older host ignores `wholeTurns`: a long last message, streamed as many entries, may begin on an earlier page.
+    let page = await agent.timeline.refetch({ direction: "tail", limit: 200, wholeTurns: true });
+    let entries = page.entries as Parameters<typeof finalAssistantText>[0];
+    for (let more = 0; more < REMOTE_MESSAGE_PAGES && page.hasOlder && page.startCursor && finalMessageCut(entries); more++) {
+      page = await agent.timeline.refetch({ direction: "before", cursor: page.startCursor, limit: 200 });
+      entries = [...(page.entries as typeof entries), ...entries];
+    }
+    return { kind: "ended", turnEnd: "completed", text: finalAssistantText(entries) };
   }
 
   private waitsOnPermissionGate(runId: string, agentId: string): boolean {
@@ -7032,7 +7054,7 @@ export class Runtime {
 
   /** A question, a plan or a mode change: a human's to answer, in the agent's conversation on its host. The manager is told once. */
   private async noteRemoteQuestion(runId: string, stepId: string, agentId: string, host: StepHost, request: PermissionRequestLike): Promise<void> {
-    const what = `agent ${agentId} on host "${host.serverId}" waits for a human (${request.name}, request ${request.id})`;
+    const what = `agent ${agentId} on host "${host.serverId}" waits for a human (${hostText(request.name, 100)}, request ${hostText(request.id, 100)})`;
     const told = await this.store.mutate(runId, (current) => {
       if (current.history.some((event) => event.type === "remote_permission" && event.detail === what)) return true;
       engine.noteEvent(current, "remote_permission", stepId, what, nowIso());
@@ -7073,7 +7095,7 @@ export class Runtime {
           await this.report(agentId, result.report);
         } catch (error) {
           if (!(error instanceof UserError || error instanceof engine.EngineError)) throw error;
-          problem = errorText(error);
+          problem = hostText(errorText(error), REMOTE_PROBLEM_MAX);
         }
       }
       if (problem) {
@@ -7104,7 +7126,7 @@ export class Runtime {
     const known = branch === undefined || invalid ? {} : { branch };
     const check = typeof known.branch === "string" ? await this.checkRemoteBranch(run, attempt.host, agentId, known.branch) : null;
     if (check?.result === "missing" && needed) problems.push(`branch "${branch}" is not on \`origin\`: push it, or give the name you pushed`);
-    return { problem: problems.length > 0 ? problems.join("; ") : null, ...known, ...(check ? { check } : {}) };
+    return { problem: problems.length > 0 ? hostText(problems.join("; "), REMOTE_PROBLEM_MAX) : null, ...known, ...(check ? { check } : {}) };
   }
 
   /** Looks for the branch on the `origin` of the run's own checkout. The host's workspace only says whether it is the same repository. */
@@ -8844,6 +8866,7 @@ export class Runtime {
     const safetyStop = safetyDiagnostic || (providerTurn && page !== null && hasProviderSafetyStop(page.entries as never));
     if (!found.attempt.report && !safetyStop) {
       lastMessage = page ? lastAssistantText(page.entries as never) : null;
+      if (found.attempt.host && lastMessage) lastMessage = lastMessage.slice(0, REMOTE_MESSAGE_MAX);
       // A failed turn whose error says so, or a turn that ended on the provider's own notice ("You've hit your weekly limit").
       const reason = turnEnd === "failed" && page ? failureText(page.entries as never) : turnEnd === "completed" ? lastMessage : null;
       outOfTokens = turnEnd === "failed" ? isQuotaError(reason) : isQuotaMessage(reason);

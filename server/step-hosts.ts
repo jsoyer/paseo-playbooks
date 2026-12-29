@@ -1,5 +1,6 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { StepHost } from "../shared/types";
+import { hostText } from "./host-text";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -14,7 +15,7 @@ const STOPPING = "the plugin is stopping";
 /** A step's host could not be reached. Never answered by using the local daemon instead. */
 export class HostUnreachableError extends Error {
   constructor(readonly serverId: string, cause: unknown) {
-    super(`Paseo host "${serverId}" cannot be reached: ${cause instanceof Error ? cause.message : String(cause)}. Check that it is connected (list_hosts)`, { cause });
+    super(`Paseo host "${serverId}" cannot be reached: ${hostText(cause instanceof Error ? cause.message : String(cause))}. Check that it is connected (list_hosts)`, { cause });
     this.name = "HostUnreachableError";
   }
 }
