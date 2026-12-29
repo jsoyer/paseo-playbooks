@@ -35,7 +35,8 @@ whether the host received it.
   agent on this daemon does not close the gate of one elsewhere. The gate keeps the host (`permission.serverId`); one saved before that
   counts as its step's.
 - One attempt may raise 50 requests that need a human, and 2000 that a policy answers, its subagents' included. After that the
-  step fails and its agent is stopped: they would fill the run and wake people without end.
+  step fails and its agent is stopped: they would fill the run and wake people without end. A request counts once, when its gate opens, the
+  manager is told of it, or a policy answers it: not when it is seen again, nor after a restart. (A restart forgets how many a policy answered.)
 - A gate of a remote agent is answered on the host first and decided in the run after. If the host does not confirm, the
   caller gets an error, the history says so (`permission_unanswered`) and the gate stays open. A local gate keeps its
   order: decided, then answered.

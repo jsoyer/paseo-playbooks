@@ -86,3 +86,63 @@ describe("1: a decision for a request on one host", () => {
     expect(pending(ctx)).toHaveLength(1);
   });
 });
+
+const ESCALATE = playbook({ head: "permissions: { remote: { on_request: escalate } }" });
+const working = async (options: Parameters<typeof setup>[0] = {}) => {
+  const ctx = await setup({ source: ESCALATE, ...options });
+  await ctx.runtime.startStep("m", "run_x", "work", "");
+  await vi.waitFor(() => expect(ctx.remote.agents.get("remote-1")!.finish).toHaveLength(1));
+  return ctx;
+};
+/** A gate as 3419803 saved it. */
+const asBefore = (saved: unknown) => {
+  for (const gate of (saved as { gates: Array<{ permission?: Record<string, unknown> }> }).gates) if (gate.permission) for (const field of ["serverId", "root"]) delete gate.permission[field];
+};
+
+describe("7: requests that are still open after a restart of the plugin", () => {
+  const LIMIT = 50;
+  const flood = (ctx: Ctx, from: number, to: number) => {
+    for (let n = from; n <= to; n++) ctx.remote.agents.get("remote-1")!.pending.push(bash(`r${n}`, `make t${n}`));
+    for (const finish of ctx.remote.agents.get("remote-1")!.finish.splice(0)) finish("permission");
+  };
+
+  it.each([["", () => undefined], [" saved by an earlier version", asBefore]])("are not counted twice%s", async (_name, edit) => {
+    const ctx = await working();
+    flood(ctx, 1, LIMIT);
+    await vi.waitFor(() => expect(pending(ctx)).toHaveLength(LIMIT));
+    await ctx.runtime.dispose();
+    const next = { ...ctx, ...(await ctx.reopen(edit)) };
+    await wait(100);
+    expect(run(next).steps.work!.status).toBe("running");
+    expect(pending(next)).toHaveLength(LIMIT);
+    // The limit still holds.
+    flood(next, LIMIT + 1, LIMIT + 1);
+    await vi.waitFor(() => expect(run(next).steps.work!.status).toBe("reported"));
+    expect(run(next).steps.work!.attempts[0]!.report!.summary).toContain("more than 50 requests for a human");
+  });
+
+  it("nor are questions, which have no gate", async () => {
+    const ctx = await working();
+    const agent = ctx.remote.agents.get("remote-1")!;
+    for (let n = 1; n <= LIMIT; n++) agent.pending.push({ id: `q${n}`, name: `Question${n}`, kind: "question" });
+    for (const finish of agent.finish.splice(0)) finish("permission");
+    await vi.waitFor(() => expect(history(ctx.store, "remote_permission")).toHaveLength(LIMIT));
+    await ctx.runtime.dispose();
+    const next = { ...ctx, ...(await ctx.reopen(() => undefined)) };
+    await wait(100);
+    expect(run(next).steps.work!.status).toBe("running");
+  });
+
+  it("nor is one whose answer by the policy has to be tried again", async () => {
+    const ctx = await working({ source: playbook({ head: "permissions: { remote: { on_request: authorize } }" }) });
+    const counted = (ctx.runtime as unknown as { remotePermissions: { raised: Map<string, unknown> } }).remotePermissions;
+    let refused = 0;
+    ctx.remote.state.onRefresh = async () => {
+      // Read for the answer, not for the list of requests.
+      if (ctx.remote.agents.get("remote-1")!.pending.length > 0 && ctx.remote.answers.length === 0 && refused < 12 && refused++ % 2 === 1) throw new Error("busy");
+    };
+    ctx.remote.ask("remote-1", bash("r1"));
+    await vi.waitFor(() => expect(ctx.remote.answers).toHaveLength(1), { timeout: 3_000 });
+    await vi.waitFor(() => expect(JSON.stringify([...counted.raised.values()])).toMatch(/^\[(1|\{"human":0,"policy":1\})\]$/));
+  });
+});

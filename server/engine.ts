@@ -2850,15 +2850,19 @@ function decidePermission(run: Run, gate: Gate, decision: GateDecision, fx: Effe
   return fx;
 }
 
-/**
- * `openPermissionGate` for an agent on another host. `fingerprint` says what the request asks for: its host may use an id again, so
- * only an open gate for the same thing keeps another from opening.
- */
-export function openRemotePermissionGate(run: Run, input: Parameters<typeof openPermissionGate>[1] & { serverId: string; fingerprint: string; partial?: boolean }, now: string): Gate | null {
-  // A gate saved before `serverId` was: its step tells which host it is of.
-  const same = (gate: Gate) => gate.kind === "permission" && gate.stepId === input.stepId && (gate.permission?.serverId ?? input.serverId) === input.serverId
-    && gate.permission?.agentId === input.agentId && gate.permission.requestId === input.requestId;
-  if (run.gates.some((gate) => same(gate) && gate.status === "pending" && gate.permission!.fingerprint === input.fingerprint)) return null;
+type HostedRequest = { stepId: string; serverId: string; agentId: string; requestId: string; fingerprint: string };
+
+/** The open gate of a request on another host. `fingerprint` says what it asks for: its host may use an id again. */
+export function openGateOf(run: Run, request: HostedRequest): Gate | undefined {
+  return run.gates.find((gate) => gate.kind === "permission" && gate.status === "pending" && gate.stepId === request.stepId
+    // A gate saved before `serverId` was: its step tells which host it is of.
+    && (gate.permission?.serverId ?? request.serverId) === request.serverId
+    && gate.permission?.agentId === request.agentId && gate.permission.requestId === request.requestId && gate.permission.fingerprint === request.fingerprint);
+}
+
+/** `openPermissionGate` for an agent on another host: only an open gate for the same thing keeps another from opening. */
+export function openRemotePermissionGate(run: Run, input: Parameters<typeof openPermissionGate>[1] & HostedRequest & { partial?: boolean }, now: string): Gate | null {
+  if (openGateOf(run, input)) return null;
   // `openPermissionGate` opens one gate per id, for good: the fingerprint and the count make this one new.
   const gate = openPermissionGate(run, { ...input, requestId: `${input.requestId}/${input.fingerprint}/${run.gates.length}` }, now);
   if (gate) gate.permission = { agentId: input.agentId, requestId: input.requestId, tool: input.tool, serverId: input.serverId, fingerprint: input.fingerprint, ...(input.partial ? { partial: true } : {}) };

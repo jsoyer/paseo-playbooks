@@ -106,8 +106,8 @@ export class RemotePermissions {
   private readonly sweeping = new Set<string>();
   /** Subagents that raised a request (see `agentKey`), with the step agent they work for. */
   private readonly subagents = new Map<string, string>();
-  /** Requests raised in an attempt (`runId/stepId/n`). */
-  private readonly raised = new Map<string, { human: number; policy: number }>();
+  /** Requests a policy answered, or tried to, in an attempt (`runId/stepId/n`). What went to a human is in the run. */
+  private readonly raised = new Map<string, number>();
 
   constructor(private readonly runtime: RemotePermissionsRuntime) {}
 
@@ -167,21 +167,24 @@ export class RemotePermissions {
     for (const key of [...this.raised.keys()]) if (key.startsWith(`${runId}/`)) this.raised.delete(key);
   }
 
-  /** Counts a request of the attempt; true when there were too many, and the step was ended for it. */
-  private async tooMany(runId: string, stepId: string, attempt: Attempt, rootId: string, by: "human" | "policy"): Promise<boolean> {
-    const key = `${runId}/${stepId}/${attempt.n}`;
-    const count = this.raised.get(key) ?? {
-      // After a restart, the gates still tell.
-      human: this.runtime.store.get(runId)!.gates.filter((gate) => gate.kind === "permission" && gate.stepId === stepId && gate.requestedAt >= attempt.startedAt).length,
-      policy: 0,
-    };
-    this.raised.set(key, count);
-    count[by] += 1;
-    const max = by === "human" ? HUMAN_REQUESTS_MAX : POLICY_REQUESTS_MAX;
-    if (count[by] <= max) return false;
+  /** The requests of an attempt that went to a human: each opened a gate, or is in the history as a question. Read from the run, so one seen again counts once, also after a restart. */
+  private forHuman(run: Run, stepId: string, attempt: Attempt): number {
+    return run.gates.filter((gate) => gate.kind === "permission" && !gate.permission?.here && gate.stepId === stepId && gate.requestedAt >= attempt.startedAt).length
+      + run.history.filter((event) => event.type === "remote_permission" && event.stepId === stepId && event.at >= attempt.startedAt).length;
+  }
+
+  private byPolicy(runId: string, stepId: string, attempt: Attempt): number {
+    return this.raised.get(`${runId}/${stepId}/${attempt.n}`) ?? 0;
+  }
+
+  private countByPolicy(runId: string, stepId: string, attempt: Attempt): void {
+    this.raised.set(`${runId}/${stepId}/${attempt.n}`, this.byPolicy(runId, stepId, attempt) + 1);
+  }
+
+  /** The attempt raised more requests than it may: its step ends. */
+  private async endFlood(runId: string, stepId: string, attempt: Attempt, rootId: string, by: "human" | "policy"): Promise<void> {
     await this.closeGates(runId, stepId, rootId, "its step was ended");
-    await this.runtime.giveUp(runId, stepId, rootId, `agent ${rootId} on host "${attempt.host?.serverId}" and its subagents raised more than ${max} requests ${by === "human" ? "for a human" : "for a permission"} in this attempt`);
-    return true;
+    await this.runtime.giveUp(runId, stepId, rootId, `agent ${rootId} on host "${attempt.host?.serverId}" and its subagents raised more than ${by === "human" ? HUMAN_REQUESTS_MAX : POLICY_REQUESTS_MAX} requests ${by === "human" ? "for a human" : "for a permission"} in this attempt`);
   }
 
   private async handleTool(runId: string, stepId: string, attempt: HostedAttempt, rootId: string, agentId: string, request: RemoteRequest, key: string): Promise<void> {
@@ -197,20 +200,25 @@ export class RemotePermissions {
     const response: Response | null = again ?? (rule !== undefined ? { behavior: "allow", selectedActionId: "allow_once" }
       : applied.policy === "authorize" ? { behavior: "allow" }
       : applied.policy === "deny" ? { behavior: "deny", message: remoteDenyMessage(applied.text) } : null);
-    if (await this.tooMany(runId, stepId, attempt, rootId, response ? "policy" : "human")) return;
     if (!response) {
       const opened = await store.mutate(runId, (run) => {
-        const gate = engine.openRemotePermissionGate(run, { stepId, serverId: attempt.host.serverId, agentId, requestId: request.id, fingerprint: requestFingerprint(request), ...text, summary, ...requestView(text.details, `on host "${attempt.host.serverId}"`) }, now());
+        const raised = { stepId, serverId: attempt.host.serverId, agentId, requestId: request.id, fingerprint: requestFingerprint(request) };
+        if (engine.openGateOf(run, raised)) return null;
+        if (this.forHuman(run, stepId, attempt) >= HUMAN_REQUESTS_MAX) return "too many";
+        const gate = engine.openRemotePermissionGate(run, { ...raised, ...text, summary, ...requestView(text.details, `on host "${attempt.host.serverId}"`) }, now());
         if (gate) engine.noteEvent(run, "permission_escalated", stepId, `${summary} (${applied.text}) → gate ${gate.id}`, now());
         return gate;
       });
-      if (opened) await this.runtime.tick();
+      if (opened === "too many") await this.endFlood(runId, stepId, attempt, rootId, "human");
+      else if (opened) await this.runtime.tick();
       return;
     }
+    if (!again && this.byPolicy(runId, stepId, attempt) >= POLICY_REQUESTS_MAX) return this.endFlood(runId, stepId, attempt, rootId, "policy");
     try {
       const answered = await this.answer(attempt.host, agentId, request.id, requestFingerprint(request), response, () => this.waiting(runId, stepId, agentId) !== null);
       // Raised again under the same id, or not for this attempt any more: the next look decides.
       if (answered !== "taken" && answered !== "unconfirmed") return void this.handled.delete(key);
+      if (!again && !this.noted.has(key)) this.countByPolicy(runId, stepId, attempt);
       if (answered === "taken") this.confirmed(key);
       else this.keepUnconfirmed(key, response);
       const allow = response.behavior === "allow";
@@ -225,6 +233,8 @@ export class RemotePermissions {
       this.handled.delete(key);
       if (this.runtime.stopping()) return;
       console.error(`[playbooks] could not handle the permission request ${hostText(request.id, 100)} of agent ${agentId}:`, hostText(message(error)));
+      // Counted once, however often it is tried: each such request is also a line in the history.
+      if (!again && !this.noted.has(key)) this.countByPolicy(runId, stepId, attempt);
       await this.noteUnanswered(runId, stepId, attempt.host, key, summary, message(error));
     }
   }
@@ -286,14 +296,15 @@ export class RemotePermissions {
 
   /** A question, a plan or a mode change: a human's to answer, in the agent's conversation on its host. The manager is told once. */
   private async noteQuestion(runId: string, stepId: string, attempt: HostedAttempt, rootId: string, agentId: string, request: RemoteRequest): Promise<void> {
-    if (await this.tooMany(runId, stepId, attempt, rootId, "human")) return;
     const what = `agent ${agentId} on host "${attempt.host.serverId}" waits for a human (${hostText(request.name, 100)}, request ${hostText(request.id, 100)})`;
     const told = await this.runtime.store.mutate(runId, (run) => {
-      if (run.history.some((event) => event.type === "remote_permission" && event.detail === what)) return true;
+      if (run.history.some((event) => event.type === "remote_permission" && event.detail === what)) return "told";
+      if (this.forHuman(run, stepId, attempt) >= HUMAN_REQUESTS_MAX) return "too many";
       engine.noteEvent(run, "remote_permission", stepId, what, now());
-      return false;
+      return "new";
     });
-    if (!told) await this.runtime.tellManager(runId, `step "${stepId}": ${what}. Only a human can answer it, in that agent's conversation on its host: tell them. You are woken when its turn ends.`);
+    if (told === "too many") return this.endFlood(runId, stepId, attempt, rootId, "human");
+    if (told === "new") await this.runtime.tellManager(runId, `step "${stepId}": ${what}. Only a human can answer it, in that agent's conversation on its host: tell them. You are woken when its turn ends.`);
   }
 
   /** Looks for requests of a remote step agent's subagents until `done`. A look that fails is made again: the wait on the step agent tells whether the host is lost. */
