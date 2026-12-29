@@ -33,6 +33,11 @@ export async function listRemoteAgents(api: PaseoApi, filter: { labels?: Record<
   return found;
 }
 
+/** The agents that carry exactly these labels and that no other agent started. The host's own filter is not relied on. */
+export function labelled(entries: RemoteAgentEntry[], wanted: Record<string, string>): RemoteAgentEntry[] {
+  return entries.filter(({ archivedAt, labels }) => !archivedAt && labels?.[PARENT_LABEL] === undefined && Object.entries(wanted).every(([key, value]) => labels?.[key] === value));
+}
+
 /** The agents that work for `rootId` on the host `serverId`, directly or through another agent. */
 export function subagentsOf(entries: RemoteAgentEntry[], rootId: string, serverId: string): RemoteAgentEntry[] {
   const parents = new Map(entries.map(({ id, labels }) => {

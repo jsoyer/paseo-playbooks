@@ -89,6 +89,7 @@ import { branchNameProblem } from "./branch-name";
 import { HostUnreachableError, lostConnection, neverSent, StepHosts, withinDeadline } from "./step-hosts";
 import { hostText } from "./host-text";
 import { oneTimeRule, DENY_MESSAGE, describePermission, describeQuestion, policyText, type PermissionRequestLike } from "./permissions";
+import { labelled, listRemoteAgents } from "./remote-agents";
 import { RemoteDeciders } from "./remote-deciders";
 import { gateHost, RemotePermissions, type RemoteRequest } from "./remote-permissions";
 import { renderTemplate, templateRefs } from "../shared/vars";
@@ -287,6 +288,8 @@ const REMOTE_OPEN_MS = 90_000;
 const REMOTE_CREATE_MS = 120_000;
 /** How long the next attempt waits for the agents of earlier ones to stop. */
 const REMOTE_STOP_MS = 15_000;
+/** Agents archived at most in one look for those that a stop of the plugin left behind. */
+const REMOTE_ORPHANS_MAX = 20;
 /** How long the plugin waits before it starts a step again whose host did not take it, by the number of such attempts in a row. */
 const REMOTE_START_PAUSES_MS = [30_000, 120_000, 300_000];
 /** A turn whose end could not be recorded (a full disk) is recorded again this many times, each after a longer pause. */
@@ -840,6 +843,8 @@ export class Runtime {
   private readonly remoteAgents = new Map<string, { host: StepHost; runId: string }>();
   /** Remote step agents whose turn the plugin is waiting for. */
   private readonly remoteWatches = new Set<string>();
+  /** Agents being created on another host, by run: until the host answers, such an agent looks like an orphan. */
+  private readonly remoteCreations = new Map<string, number>();
   /** Start reserves a run id and playbook snapshot for the worktree it creates. */
   private readonly reservations = new Map<string, Reservation[]>();
   /** Starts in a new workspace whose reservation does not exist yet (the workspace is still being created): key (project, playbook, canonical inputs) -> the run id it will have. */
@@ -1328,6 +1333,7 @@ export class Runtime {
         }
         if (manager.agent.status === "running") this.busyManagers.add(run.managerAgentId);
       }
+      if (run.version === HOSTED_RUN_VERSION) void this.recoverOrphans(run.id);
       for (const [stepId, state] of Object.entries(run.steps)) {
         if (state.status !== "running") continue;
         const attempt = state.attempts.at(-1)!;
@@ -2616,6 +2622,7 @@ export class Runtime {
       return block ? [{ name: targetName(candidate), block }] : [];
     }));
     const config = await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, target));
+    await this.archiveOrphans(run.id, host, { gate: gate.id });
     const agent = await this.createRemoteAgent(run.id, host, {
       config: withCodexQuestionGuidance({ ...config, systemPrompt: remoteDeciderSystemPrompt(run.playbook, gate, role, choices, host) }),
       title: `${run.playbook.title} · ${role.title} · ${gate.id}`,
@@ -6745,7 +6752,44 @@ export class Runtime {
     });
   }
 
+  /**
+   * Archives the agents that this plugin created on a host for a step or a gate and that nothing in the run knows: it stopped, or the
+   * connection was lost, before the agent could be saved. Its labels name a run of this store and the step or gate asked for, no
+   * agent started it, and no attempt or gate of any run has it. Never keeps anything from starting.
+   */
+  private async archiveOrphans(runId: string, host: StepHost, of: { step: string } | { gate: string }): Promise<void> {
+    try {
+      const wanted = { [RUN_LABEL]: runId, ..."step" in of ? { [STEP_LABEL]: of.step } : { [GATE_LABEL]: of.gate } };
+      const creating = () => (this.remoteCreations.get(runId) ?? 0) > 0;
+      if (creating()) return;
+      const listed = await withinDeadline(this.hosts.api(host).then((api) => listRemoteAgents(api, { labels: wanted })), REMOTE_USAGE_MS, host.serverId, "list its agents");
+      const run = this.store.get(runId);
+      if (this.disposed || !run || creating()) return;
+      for (const { id, labels } of labelled(listed, wanted).slice(0, REMOTE_ORPHANS_MAX)) {
+        const attempt = labels?.["playbooks/attempt"];
+        if (("step" in of && !/^\d{1,6}$/.test(attempt ?? "")) || !this.isUsableRemoteId(id) || run.remoteStops?.some((stop) => stop.agentId === id)) continue;
+        await this.store.mutate(runId, (current) => engine.noteEvent(current, "remote_agent_orphan", "step" in of ? of.step : null, `archiving agent ${id} on host "${host.serverId}": it was created for ${"step" in of ? `attempt ${attempt}` : `gate ${of.gate}`} and never saved in the run`, nowIso()));
+        await this.stopRemoteAgent(id, { host, runId }, true);
+      }
+    } catch (error) {
+      console.error(`[playbooks] could not look for agents left on host "${host.serverId}" by ${runId}:`, hostText(errorText(error)));
+    }
+  }
+
+  /** After a restart: `archiveOrphans` for the steps on other hosts that are not done, except those the plugin is about to start, which look by themselves. */
+  private async recoverOrphans(runId: string): Promise<void> {
+    const run = this.store.get(runId)!;
+    for (const step of run.playbook.steps) {
+      const host = stepHost(step);
+      const status = run.steps[step.id]?.status;
+      if (!host || step.kind !== "agent" || status === "completed" || status === "skipped" || this.startingSteps.has(`${runId}/${step.id}`)) continue;
+      if (status === "ready" && !isPaused(run) && (isManagerless(run) || (this.options.autoStartAgents !== false && engine.autoStarts(run, step.id)))) continue;
+      await this.archiveOrphans(runId, host, { step: step.id });
+    }
+  }
+
   private async createRemoteAgent(runId: string, host: StepHost, options: { config: AgentConfig; title: string; labels: Record<string, string> }) {
+    this.remoteCreations.set(runId, (this.remoteCreations.get(runId) ?? 0) + 1);
     try {
       const workspace = await this.hosts.repeatable(host, (api) => withinDeadline(api.workspaces.open({ cwd: host.cwd }), REMOTE_OPEN_MS, host.serverId, `open ${host.cwd}`));
       // Never repeated: when the connection is lost here, the agent may exist. One that is created after the deadline has no attempt.
@@ -6756,6 +6800,10 @@ export class Runtime {
       return agent;
     } catch (error) {
       throw new RemoteStepError(hostFailure(host, `could not start an agent in ${host.cwd}`, error));
+    } finally {
+      const left = this.remoteCreations.get(runId)! - 1;
+      if (left > 0) this.remoteCreations.set(runId, left);
+      else this.remoteCreations.delete(runId);
     }
   }
 
@@ -6808,6 +6856,8 @@ export class Runtime {
       }
       config = await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, first, chosen));
       target = config.provider;
+      // Now that the host answers.
+      await this.archiveOrphans(run.id, host, { step: stepId });
       if (step.reuseAgentOnReentry) {
         session = await this.remoteReentry(run, stepId, host, config, previous);
         await this.quietRemoteAgents(run.id, stepId, this.earlierRemoteAgents(run, stepId, attemptNo).filter(({ agentId }) => agentId !== session.agent?.id));
