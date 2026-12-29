@@ -116,9 +116,10 @@ export class RemotePermissions {
     const attempt = run.steps[stepId]?.attempts.at(-1);
     const known = attempt?.host && this.subagents.get(agentKey({ runId: run.id, stepId, attempt: attempt as HostedAttempt }, agentId));
     if (known || !attempt?.host || attempt.agents.some((agent) => agent.agentId === agentId)) return known ?? agentId;
-    // After a restart only the gate tells: opened while this agent worked on the step, it is one of its subagents'.
+    // After a restart only the gate tells. One saved before `root` was: opened while this agent worked on the step, it is one of its subagents'.
     const since = attempt.agents.at(-1)?.at ?? attempt.startedAt;
-    return run.gates.some((gate) => gate.stepId === stepId && gate.status === "pending" && gate.permission?.agentId === agentId && gate.requestedAt >= since) ? attempt.agentId : agentId;
+    const gate = run.gates.findLast((candidate) => candidate.stepId === stepId && candidate.status === "pending" && candidate.permission?.agentId === agentId && candidate.permission.fingerprint !== undefined);
+    return gate?.permission?.root ?? (gate && gate.requestedAt >= since ? attempt.agentId : agentId);
   }
 
   /** The last attempt of a step whose gate has a host (`gateHost`). */
@@ -205,7 +206,7 @@ export class RemotePermissions {
         const raised = { stepId, serverId: attempt.host.serverId, agentId, requestId: request.id, fingerprint: requestFingerprint(request) };
         if (engine.openGateOf(run, raised)) return null;
         if (this.forHuman(run, stepId, attempt) >= HUMAN_REQUESTS_MAX) return "too many";
-        const gate = engine.openRemotePermissionGate(run, { ...raised, ...text, summary, ...requestView(text.details, `on host "${attempt.host.serverId}"`) }, now());
+        const gate = engine.openRemotePermissionGate(run, { ...raised, root: rootId, ...text, summary, ...requestView(text.details, `on host "${attempt.host.serverId}"`) }, now());
         if (gate) engine.noteEvent(run, "permission_escalated", stepId, `${summary} (${applied.text}) → gate ${gate.id}`, now());
         return gate;
       });
@@ -342,13 +343,21 @@ export class RemotePermissions {
     }
   }
 
+  /** The open gates of a remote step agent and of its subagents. */
+  private openGates(runId: string, stepId: string, rootId: string): Gate[] {
+    const run = this.runtime.store.get(runId);
+    return run?.gates.filter((gate) => gate.stepId === stepId && gate.status === "pending" && gateHost(run, gate) && (gate.permission!.root ?? this.rootOf(run, stepId, gate.permission!.agentId)) === rootId) ?? [];
+  }
+
+  /** Whether a human still has to answer this step agent or one of its subagents. */
+  waitsForHuman(runId: string, stepId: string, rootId: string): boolean {
+    return this.openGates(runId, stepId, rootId).length > 0;
+  }
+
   /** Closes the open gates of a remote step agent and of its subagents. */
   async closeGates(runId: string, stepId: string, rootId: string, why: string): Promise<void> {
-    const mine = (run: Run) => run.gates.filter((gate) => gate.stepId === stepId && gate.status === "pending" && gateHost(run, gate) && this.rootOf(run, stepId, gate.permission!.agentId) === rootId);
-    const run = this.runtime.store.get(runId);
-    if (!run || mine(run).length === 0) return;
-    const ids = new Set(mine(run).map((gate) => gate.id));
-    await this.dismiss(runId, ids, why);
+    const ids = new Set(this.openGates(runId, stepId, rootId).map((gate) => gate.id));
+    if (ids.size > 0) await this.dismiss(runId, ids, why);
   }
 
   private async dismiss(runId: string, ids: Set<string>, why: string): Promise<void> {

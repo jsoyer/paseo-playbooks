@@ -99,6 +99,45 @@ const asBefore = (saved: unknown) => {
   for (const gate of (saved as { gates: Array<{ permission?: Record<string, unknown> }> }).gates) if (gate.permission) for (const field of ["serverId", "root"]) delete gate.permission[field];
 };
 
+describe("6: a host that is lost while a subagent waits for a human", () => {
+  const asked = async () => {
+    const ctx = await working();
+    ctx.remote.spawn("kid", "remote-1").pending.push(bash("r1"));
+    await vi.waitFor(() => expect(pending(ctx)).toHaveLength(1));
+    return ctx;
+  };
+
+  it("does not end the step, and the gate can be decided once the host is back", async () => {
+    const ctx = await asked();
+    ctx.remote.drop("Host srv_gpu is offline");
+    // Well past the limit (20 ms, reads every ms).
+    await wait(150);
+    expect(ctx.step().status).toBe("running");
+    expect(pending(ctx)).toHaveLength(1);
+    ctx.remote.state.down = null;
+    await decide(ctx, pending(ctx)[0]!.id, "allow");
+    expect(ctx.remote.answers).toMatchObject([{ agentId: "kid", behavior: "allow" }]);
+    // Nothing waits for a human any more: a host that stays away ends the step again.
+    ctx.remote.drop("Host srv_gpu is offline");
+    await ctx.settled("reported");
+  });
+
+  it.each([["", () => undefined], [" saved by an earlier version", asBefore]])("nor after a restart of the plugin%s", async (_name, edit) => {
+    const ctx = await asked();
+    await ctx.runtime.dispose();
+    ctx.remote.drop("Host srv_gpu is offline");
+    const next = { ...ctx, ...(await ctx.reopen(edit)) };
+    await wait(150);
+    expect(run(next).steps.work!.status).toBe("running");
+    expect(pending(next)).toHaveLength(1);
+    ctx.remote.state.down = null;
+    await decide(next, pending(next)[0]!.id, "deny");
+    expect(ctx.remote.answers).toMatchObject([{ agentId: "kid", behavior: "deny" }]);
+    ctx.remote.end("remote-1", block(RESULT));
+    await vi.waitFor(() => expect(run(next).steps.work!.status).toBe("reported"));
+  });
+});
+
 describe("7: requests that are still open after a restart of the plugin", () => {
   const LIMIT = 50;
   const flood = (ctx: Ctx, from: number, to: number) => {

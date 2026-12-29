@@ -46,12 +46,13 @@ whether the host received it.
 - A request that is not pending any more on the host is never answered. That holds after a restart too: the host's list,
   not the plugin's memory, says what is left to answer.
 - A gate stays open while its host cannot be reached, and the step is not given up meanwhile (its own timeout still
-  applies): an agent that waits for a human has no work to lose. The gate closes when the host says the request is gone, or
+  applies): an agent that waits for a human has no work to lose. This holds for a request of a subagent too, whose step agent may be waiting
+  for it: the gate keeps the step agent it counts for (`permission.root`). The gate closes when the host says the request is gone, or
   when the step stops waiting for that agent.
 - The wait on the step agent does not report its subagents. While it runs, the plugin lists the agents of its project on that
   host every 15 seconds, follows `paseo.parent-agent-id` up to 10 levels, and handles their requests in the same way: same
-  policy (`permissions.remote`), gates on the same step, one answer each. Their gates close with the step agent's turn. No
-  new field is stored: after a restart, a gate on a remote step that names another agent is a subagent's.
+  policy (`permissions.remote`), gates on the same step, one answer each. Their gates close with the step agent's turn. A
+  gate saved before it kept its step agent, and which names another one, is a subagent's.
 - An agent on another host may start one on the plugin's own daemon. Its requests are raised and answered here, by the stricter of the
   local policy and `permissions.remote` (`deny`, then `escalate`, then `authorize`). Only a label it carries says who its parent is, so
   the label may cost it rights but never give it any. When both policies ask a human, an `allow` rule must be in both lists. The same holds

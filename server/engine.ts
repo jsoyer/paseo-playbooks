@@ -2861,11 +2861,11 @@ export function openGateOf(run: Run, request: HostedRequest): Gate | undefined {
 }
 
 /** `openPermissionGate` for an agent on another host: only an open gate for the same thing keeps another from opening. */
-export function openRemotePermissionGate(run: Run, input: Parameters<typeof openPermissionGate>[1] & HostedRequest & { partial?: boolean }, now: string): Gate | null {
+export function openRemotePermissionGate(run: Run, input: Parameters<typeof openPermissionGate>[1] & HostedRequest & { root: string; partial?: boolean }, now: string): Gate | null {
   if (openGateOf(run, input)) return null;
   // `openPermissionGate` opens one gate per id, for good: the fingerprint and the count make this one new.
   const gate = openPermissionGate(run, { ...input, requestId: `${input.requestId}/${input.fingerprint}/${run.gates.length}` }, now);
-  if (gate) gate.permission = { agentId: input.agentId, requestId: input.requestId, tool: input.tool, serverId: input.serverId, fingerprint: input.fingerprint, ...(input.partial ? { partial: true } : {}) };
+  if (gate) gate.permission = { agentId: input.agentId, requestId: input.requestId, tool: input.tool, serverId: input.serverId, root: input.root, fingerprint: input.fingerprint, ...(input.partial ? { partial: true } : {}) };
   return gate;
 }
 

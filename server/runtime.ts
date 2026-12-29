@@ -7381,8 +7381,8 @@ export class Runtime {
         reached = Date.now();
       } catch (error) {
         if (!this.remoteAttempt(runId, stepId, agentId)) return null;
-        // An agent that waits for a human's decision does no work that could be lost: its gate stays open until the host is back.
-        if (this.waitsOnPermissionGate(runId, agentId)) reached = Date.now();
+        // While it, or a subagent of its, waits for a human's decision, the gate stays open until the host is back.
+        if (this.remotePermissions.waitsForHuman(runId, stepId, agentId)) reached = Date.now();
         else failures += 1;
         // The count too: after the machine slept, the first read fails long after the last good one.
         if (failures < REMOTE_READ_FAILURES || Date.now() - reached < (this.options.remoteGiveUpMs ?? REMOTE_GIVE_UP_MS)) {
@@ -7531,10 +7531,6 @@ export class Runtime {
       entries = [...(page.entries as typeof entries), ...entries];
     }
     return { kind: "ended", turnEnd: "completed", text: finalAssistantText(entries) };
-  }
-
-  private waitsOnPermissionGate(runId: string, agentId: string): boolean {
-    return this.store.get(runId)?.gates.some((gate) => gate.kind === "permission" && gate.status === "pending" && gate.permission?.agentId === agentId) ?? false;
   }
 
   /**
