@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { choicesOfGate } from "../shared/gates";
 import { describeHostedPermission, describePermission } from "./permissions";
@@ -537,5 +539,50 @@ steps:
     late.remote.drop("Host srv_gpu is offline");
     await restarted(late);
     await vi.waitFor(() => expect(stopped(late, "remote-1")).toBe(true));
+  });
+});
+
+describe("a run saved by 3419803 goes on", () => {
+  const load = async (name: string, before: (ctx: Ctx) => void = () => undefined) => {
+    const ctx = await working();
+    await ctx.runtime.dispose();
+    before(ctx);
+    const file = JSON.parse(await readFile(path.join(__dirname, "../test/fixtures/runs-3419803", `${name}.json`), "utf8")) as Record<string, unknown>;
+    const next = await ctx.reopen((saved) => {
+      const { workspaceDir } = saved as unknown as { workspaceDir: string };
+      for (const key of Object.keys(saved)) delete (saved as Record<string, unknown>)[key];
+      Object.assign(saved, file, { workspaceDir });
+    });
+    return { ...ctx, ...next };
+  };
+
+  it("with its open gates, of the step agent and of a subagent", async () => {
+    const ctx = await load("gates", ({ remote }) => {
+      remote.spawn("kid", "remote-1").pending.push(bash("r1"));
+      remote.agents.get("remote-1")!.pending.push(bash("r2"));
+    });
+    await wait(40);
+    // Seen again on the host: no second gate, and none is closed.
+    expect(run(ctx).gates.map((gate) => [gate.permission!.agentId, gate.status])).toEqual([["kid", "pending"], ["remote-1", "pending"]]);
+    await decide(ctx, run(ctx).gates[0]!.id, "allow");
+    await decide(ctx, run(ctx).gates[1]!.id, "deny");
+    expect(ctx.remote.answers).toMatchObject([{ agentId: "kid", behavior: "allow" }, { agentId: "remote-1", behavior: "deny" }]);
+    ctx.remote.end("remote-1", block(RESULT));
+    await vi.waitFor(() => expect(run(ctx).steps.work!.status).toBe("reported"));
+  });
+
+  it("with an agent that has to stop", async () => {
+    const ctx = await load("stops");
+    await vi.waitFor(() => expect(ctx.remote.agents.get("remote-1")!.archivedAt).toBe("now"));
+    await vi.waitFor(() => expect(run(ctx)).not.toHaveProperty("remoteStops"));
+  });
+
+  it("with a prompt that did not arrive", async () => {
+    const ctx = await load("owed", ({ remote }) => void (remote.agents.get("remote-1")!.status = "idle"));
+    await vi.waitFor(() => expect(ctx.remote.agents.get("remote-1")!.sent).toHaveLength(2));
+    expect(ctx.remote.agents.get("remote-1")!.sent[1]).toMatch(/^more/);
+    await vi.waitFor(() => expect(run(ctx).steps.work!.attempts[0]).not.toHaveProperty("owed"));
+    ctx.remote.end("remote-1", block(RESULT));
+    await vi.waitFor(() => expect(run(ctx).steps.work!.status).toBe("reported"));
   });
 });
