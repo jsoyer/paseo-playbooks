@@ -255,7 +255,7 @@ function clientOf(daemon: ReturnType<typeof fakeDaemon>) {
   return { api, cut: () => drop(connectionLost), restore };
 }
 
-export async function setup(options: { source?: string; /** `defaults/main.yaml`. */ defaults?: string; /** Scripts of `scripts/`, by name. */ scripts?: Record<string, string>; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; /** How long a host may stay out of reach. */ giveUpMs?: number; startPausesMs?: number[]; /** How long the creation of a remote agent may take. */ createMs?: number; /** How long a gate decider on another host may take. */ deciderMs?: number; /** The least time an attempt waits for tokens. */ waitMinMs?: number; reachable?: boolean; /** Other hosts, each its own daemon, by server id. */ others?: string[]; /** What the plugin's own daemon reports as provider usage. */ usage?: unknown; /** Why the plugin cannot list its hosts. */ hostsError?: string; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
+export async function setup(options: { source?: string; /** `defaults/main.yaml`. */ defaults?: string; /** Scripts of `scripts/`, by name. */ scripts?: Record<string, string>; autoStart?: boolean; /** Between two failed reads of a remote agent. */ retryMs?: number; /** How long a host may stay out of reach. */ giveUpMs?: number; startPausesMs?: number[]; /** How long the creation of a remote agent may take. */ createMs?: number; /** How long a gate decider on another host may take. */ deciderMs?: number; /** The least time an attempt waits for tokens. */ waitMinMs?: number; reachable?: boolean; /** `srv_local` is the plugin's own daemon, as it really is: one set of agents. */ own?: boolean; /** Other hosts, each its own daemon, by server id. */ others?: string[]; /** What the plugin's own daemon reports as provider usage. */ usage?: unknown; /** Why the plugin cannot list its hosts. */ hostsError?: string; /** Gives the run's checkout an `origin`, with these branches. */ branches?: string[] } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "step-host-run-"));
   temps.push(dir);
   const git = async (cwd: string, ...args: string[]) => void (await promisify(execFile)("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd }));
@@ -296,7 +296,7 @@ export async function setup(options: { source?: string; /** `defaults/main.yaml`
   const clients: Array<ReturnType<typeof clientOf>> = [];
   const client = vi.fn(async (serverId: string) => {
     if (options.reachable === false) throw new Error(`Host ${serverId} is offline`);
-    const opened = clientOf(others[serverId] ?? remote);
+    const opened = clientOf(options.own && serverId === "srv_local" ? local : others[serverId] ?? remote);
     clients.push(opened);
     return opened.api;
   });

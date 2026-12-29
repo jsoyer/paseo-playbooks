@@ -9795,6 +9795,8 @@ export class Runtime {
 
   /** Lifecycle hook: any agent's turn ended. */
   async onTurnEnded(agentId: string, outcome: "completed" | "failed" | "canceled", parentAgentId: string | null = null, providerError = ""): Promise<void> {
+    // Its host is this daemon: whoever waits for it there reads its result, and records its tokens.
+    if (this.remoteOf(agentId)) return;
     const safetyDiagnostic = isProviderSafetyDiagnostic(providerError);
     const initialStep = this.stepRunOf(agentId);
     const initialAttempt = initialStep?.run.steps[initialStep.stepId]?.attempts.at(-1)?.n;
@@ -9975,6 +9977,8 @@ export class Runtime {
     this.pendingHandoffs.delete(agentId);
     await this.bus.dropOwner(agentId);
     await this.onPermissionResolved(agentId, null, "the agent was archived").catch((error) => console.error("[playbooks] permission gate close failed:", errorText(error)));
+    // Its host is this daemon: whoever waits for it there sees that it is gone.
+    if (this.remoteOf(agentId)) return;
     const decider = this.deciderOf(agentId);
     if (decider) {
       this.stoppedDeciders.add(agentId);

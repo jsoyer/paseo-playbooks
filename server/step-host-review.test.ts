@@ -257,3 +257,83 @@ describe("2: what a human sees before allowing a request of another host", () =>
     });
   });
 });
+
+describe("3: a step whose host is the plugin's own daemon", () => {
+  const OWN = "{ provider: claude, model: local-only, mode: bypassPermissions, host: { serverId: srv_local, cwd: /home/me/repo } }";
+  const own = async (options: Parameters<typeof setup>[0] = {}) => {
+    const ctx = await setup({ own: true, defaults: `tiers:\n  gpu: ${OWN}\n`, ...options });
+    await ctx.runtime.startStep("m", "run_x", "work", "");
+    const id = ctx.step().attempts[0]!.agentId;
+    const agent = ctx.local.agents.get(id)!;
+    await vi.waitFor(() => expect(agent.finish).toHaveLength(1));
+    /** As the daemon does it: the turn is over, its hook runs, and whoever waits for the agent hears of it later. */
+    const end = async (text: string) => {
+      agent.entries.push({ item: { type: "assistant_message", text } });
+      agent.status = "idle";
+      await ctx.runtime.onTurnEnded(id, "completed");
+      for (const finish of agent.finish.splice(0)) finish("idle");
+    };
+    return { ...ctx, id, agent, end };
+  };
+
+  it("ends its turn on one path: no reminder, and the report is read", async () => {
+    const { agent, end, settled, step } = await own();
+    agent.usage = { inputTokens: 100, outputTokens: 10 };
+    await end(block(RESULT));
+    await settled("reported");
+    expect(agent.sent).toHaveLength(1);
+    expect(step().attempts[0]).toMatchObject({ report: { outcome: "success", outputs: { branch: "feat/x" } }, usage: { inputTokens: 100, outputTokens: 10 } });
+  });
+
+  it("has a turn without a result reminded once, and its tokens counted once", async () => {
+    const { agent, end, settled, step } = await own();
+    agent.usage = { inputTokens: 100, outputTokens: 10 };
+    await end("I think I am done.");
+    await vi.waitFor(() => expect(agent.finish).toHaveLength(1));
+    await wait(30);
+    expect(agent.sent).toHaveLength(2);
+    agent.usage = { inputTokens: 150, outputTokens: 15 };
+    await end(block(RESULT));
+    await settled("reported");
+    expect(agent.sent).toHaveLength(2);
+    expect(step().attempts[0]!.usage).toMatchObject({ inputTokens: 150, outputTokens: 15 });
+  });
+
+  it("keeps the result of a turn whose agent is archived while it is recorded", async () => {
+    const { agent, id, runtime, step, settled, local } = await own();
+    agent.usage = { inputTokens: 1 };
+    let archived = false;
+    local.state.onRefresh = async () => {
+      if (archived || agent.status !== "idle") return;
+      archived = true;
+      await runtime.onAgentArchived(id, null);
+    };
+    local.end(id, block(RESULT));
+    await settled("reported");
+    expect(archived).toBe(true);
+    expect(step().attempts[0]).toMatchObject({ turnEnd: "completed", report: { outcome: "success" } });
+  });
+
+  it("the same for a gate's decider", async () => {
+    const source = `
+title: Release
+steps:
+  - id: ok
+    gate: { question: "Ship it?", decider: { by: role, role: reviewer, agent: { tier: gpu } } }
+`;
+    const ctx = await setup({ own: true, defaults: `tiers:\n  gpu: ${OWN}\n`, source });
+    await ctx.runtime.requestGate("m", "run_x", "ok", "Ship?", "");
+    await vi.waitFor(() => expect(run(ctx).gates[0]?.deciderAgentId).toBeTruthy());
+    const id = run(ctx).gates[0]!.deciderAgentId!;
+    const agent = ctx.local.agents.get(id)!;
+    await vi.waitFor(() => expect(agent.finish).toHaveLength(1));
+    agent.usage = { inputTokens: 7 };
+    agent.entries.push({ item: { type: "assistant_message", text: block({ decision: "approved", comment: "Fine" }) } });
+    agent.status = "idle";
+    await ctx.runtime.onTurnEnded(id, "completed");
+    expect(agent.sent).toHaveLength(1);
+    for (const finish of agent.finish.splice(0)) finish("idle");
+    await vi.waitFor(() => expect(run(ctx).gates[0]).toMatchObject({ status: "approved", decidedVia: "role", usage: { inputTokens: 7 } }));
+    expect(run(ctx).gates[0]!.escalated).toBeNull();
+  });
+});
