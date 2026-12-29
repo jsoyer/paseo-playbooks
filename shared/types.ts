@@ -1396,7 +1396,8 @@ export type PlanningOnly = z.infer<typeof PlanningOnlySchema>;
 
 export const RunSchema = z.object({
   planningOnly: PlanningOnlySchema.optional(),
-  version: z.literal(1),
+  /** `HOSTED_RUN_VERSION` as soon as the run has an agent on another host (ADR 2026-12-29-hosted-run-version). */
+  version: z.union([z.literal(1), z.literal(2)]),
   id: z.string(),
   playbook: PlaybookSchema,
   workspaceId: z.string(),
@@ -1788,6 +1789,20 @@ export function isAgentlessAttempt(agentId: string): boolean {
 /** The connected host a step's agent runs on: its route's, else its tier's; null = the plugin's own daemon. */
 export function stepHost(step: { agent?: AgentSettings; route?: { host?: StepHost | undefined } | undefined }): StepHost | null {
   return step.route?.host ?? step.agent?.host ?? null;
+}
+
+/** The version of a run with an agent on another host. An older plugin, which would run that agent on its own daemon, accepts version 1 only and leaves the file alone. */
+export const HOSTED_RUN_VERSION = 2;
+
+/** Whether the run has, had or can get an agent on another host. */
+export function isHostedRun(run: Pick<Run, "playbook" | "gates" | "steps">): boolean {
+  return Object.values(run.steps).some((state) => state.attempts.some((attempt) => attempt.host)) || namesHost([run.playbook.steps, run.playbook.roles, run.gates]);
+}
+
+function namesHost(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  if (Array.isArray(value)) return value.some(namesHost);
+  return Object.entries(value).some(([key, entry]) => (key === "host" ? StepHostSchema.safeParse(entry).success : namesHost(entry)));
 }
 
 /** A singleton's pipeline run: it keeps the waiting lists and jobs; its batches are other runs. */

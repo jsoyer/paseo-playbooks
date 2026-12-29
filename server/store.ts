@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
 import { pluginDataDir } from "./data-dir";
 import { upcastRunNames } from "../shared/legacy-names";
-import { RunSchema, type Run } from "../shared/types";
+import { HOSTED_RUN_VERSION, RunSchema, isHostedRun, type Run } from "../shared/types";
 import { accrueWaits } from "../shared/wait";
 import { DEFAULT_EVENT_CORE, type EventCoreConfig } from "./config";
 import { areaOfEvent, checkParity, genesisType, takeEvents, verifyLog, type Area, type DomainEvent } from "./event-core";
@@ -41,6 +41,8 @@ export function defaultRunsDir(): string {
 export class RunStore {
   private readonly snapshots = new RunSnapshots();
   private readonly runs = new Map<string, Run>();
+  /** Ids of the runs with an agent on another host. */
+  private readonly hosted = new Set<string>();
   private readonly repaired = new Set<string>();
   private readonly queues = new Map<string, Promise<unknown>>();
   /** Writes in flight, awaited by close. */
@@ -93,6 +95,7 @@ export class RunStore {
         recheckReviews(run, new Date().toISOString());
         if (added.length) this.repaired.add(run.id);
         if (added.length > 0) console.warn(`[playbooks] ${run.id}: added the missing state of ${added.length} step(s): ${added.slice(0, 5).join(", ")}${added.length > 5 ? ", ..." : ""}`);
+        this.markHosted(run);
         this.runs.set(run.id, run);
       } catch (error) {
         console.error(`[playbooks] skipping unreadable run file ${name}:`, (error as Error).message);
@@ -120,6 +123,18 @@ export class RunStore {
 
   list(): Run[] {
     return [...this.runs.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  /** The runs with an agent on another host; most stores have none. */
+  hostedRuns(): Run[] {
+    return [...this.hosted].flatMap((id) => this.runs.get(id) ?? []);
+  }
+
+  /** Gives a run with an agent on another host its version, which keeps an older plugin off its file. Never taken back: an old attempt still names its host. */
+  private markHosted(run: Run): void {
+    if (run.version !== HOSTED_RUN_VERSION && !isHostedRun(run)) return;
+    run.version = HOSTED_RUN_VERSION;
+    this.hosted.add(run.id);
   }
 
   get(id: string): Run | undefined {
@@ -240,6 +255,7 @@ export class RunStore {
     if (!this.runs.has(id)) throw new Error("Unknown or quarantined run");
     await this.snapshots.remove(path.join(this.dir, id + ".json"));
     this.runs.delete(id);
+    this.hosted.delete(id);
     this.queues.delete(id);
     await this.log.remove(id);
   }
@@ -253,6 +269,7 @@ export class RunStore {
   private async write(run: Run, create = false): Promise<void> {
     if (this.closed && (hasReviewGuard(run) || run.cancellationCleanup)) throw new Error("Cannot persist guards on a closed store");
     if (this.closed && run.planningOnly) throw new Error("Cannot persist planning only on a closed store");
+    this.markHosted(run);
     if (this.closed) return;
     const file = path.join(this.dir, `${run.id}.json`);
     const done = this.snapshots.write(file, run, create);
