@@ -328,6 +328,37 @@ export function remoteReportReminder(stepId: string, problem: string): string {
   return `[playbooks] Your turn ended without a usable result for step "${stepId}": ${problem}. If your work is done, answer with the fenced \`json\` block described in your instructions (outcome, summary, branch, outputs) as the end of your message. If you are still waiting for something, keep waiting in this turn with a bounded foreground poll, then answer with the block.`;
 }
 
+/** `gateDeciderSystemPrompt` for a decider on another host, which has no report_gate_decision tool. */
+export function remoteDeciderSystemPrompt(playbook: Playbook, gate: Gate, role: Role, choices: GateChoice[], host: StepHost): string {
+  const rules = agentRulesText(playbook);
+  return `${roleInstructions(role, hostCheckout(host))}${rules ? `\n\n${rules}` : ""}
+
+This role is READONLY: do not edit, create or delete tracked files, do not commit and do not switch branches.
+
+You decide gate "${gate.id}" (step "${gate.stepId}") of the playbook "${playbook.title}" in place of a human,
+when your instructions allow it. Otherwise leave it to a human: that is always allowed. You run on another machine than the
+run: your checkout is ${host.cwd}, and what the run changed is there only after you fetched its branch.
+
+You do not have the report_gate_decision tool. When you are done, end your last message with your decision in one fenced
+\`json\` block, and nothing after it:
+
+\`\`\`json
+{ "decision": "<your decision>", "comment": "<your reason>" }
+\`\`\`
+
+- decision: one of ${choices.map((choice) => `"${choice.id}"`).join(", ")}, or "escalate" to leave the gate to a human
+- comment: your reason, in one or two sentences; a human reads it with the decision
+Do not create other agents, and do not end your turn without the block.`;
+}
+
+/** The end of the messages to a gate's decider on another host. */
+export const REMOTE_DECISION_RULE = "Decide, or escalate: end your message with the fenced `json` block described in your instructions (decision, comment).";
+
+/** `gateDeciderPrompt` for a decider on another host. */
+export function remoteDeciderPrompt(run: Run, gate: Gate, choices: GateChoice[]): string {
+  return gateDeciderPrompt(run, gate, choices, REMOTE_DECISION_RULE);
+}
+
 /** The silence reminder of a step agent on another host. */
 export function remoteSilenceReminder(stepId: string, silentMin: number, timeoutInMin: number | null): string {
   const why = timeoutInMin !== null ? `The timeout of step "${stepId}" fires in about ${timeoutInMin} min` : `Step "${stepId}" has shown no activity for ${silentMin} min`;
@@ -352,7 +383,7 @@ not end your turn without calling it.`;
 }
 
 /** First message of a gate's role decider: the gate, its choices, and what the run did so far. */
-export function gateDeciderPrompt(run: Run, gate: Gate, choices: GateChoice[]): string {
+export function gateDeciderPrompt(run: Run, gate: Gate, choices: GateChoice[], closing = "Decide, or escalate, with report_gate_decision."): string {
   const done = run.playbook.steps.filter((step) => run.steps[step.id]?.status === "completed" || step.id === gate.stepId);
   const steps = done
     .map((step) => {
@@ -367,7 +398,7 @@ export function gateDeciderPrompt(run: Run, gate: Gate, choices: GateChoice[]): 
     `Choices:\n${choices.map((choice) => `- "${choice.id}": ${choice.label}${choice.comment === "required" ? " (needs a comment)" : ""}`).join("\n")}`,
     `Run inputs:\n${JSON.stringify(run.inputs, null, 2)}`,
     steps ? `Steps so far:\n${steps}` : "",
-    "Decide, or escalate, with report_gate_decision.",
+    closing,
   ]
     .filter(Boolean)
     .join("\n\n");

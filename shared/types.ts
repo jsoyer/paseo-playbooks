@@ -1164,6 +1164,8 @@ export const GateSchema = z.object({
   decider: GateDeciderSchema.default({ by: "human" }),
   /** With a role decider: the agent deciding it, once started. */
   deciderAgentId: z.string().nullable().default(null),
+  /** That agent runs on another host, since then. Absent on the plugin's own daemon. */
+  remoteDecider: z.object({ host: StepHostSchema, since: z.string() }).optional(),
   /** What the role decider's agent spent. */
   usage: UsageSchema.nullable().optional(),
   /** Set when the manager or role decider left the gate to a human: its reason. */

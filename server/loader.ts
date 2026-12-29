@@ -2197,7 +2197,6 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     const decider = roles[raw.role];
     if (decider && !decider.readonly) err(`${at}.role: role "${raw.role}" decides gates, so it must be \`readonly: true\``);
     const agent = mergeAgent(defaults.agent, playbookAgent, decider?.agent, resolveAgent(raw.agent, tiers, `${at}.agent`, err));
-    refuseHost(agent, `${at}.agent`, "a gate's decider", err);
     return { by: "role", role: raw.role, agent };
   };
 
@@ -2949,6 +2948,12 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
   }
   if (errors.length === 0) {
     for (const step of finalSteps) {
+      for (const decider of [step.decider, ...Object.values(step.on ?? {}).map((transition) => ("decider" in transition ? transition.decider : undefined))]) {
+        if (!decider?.agent?.host) continue;
+        const at = `step "${step.id}": its decider's \`host\` (${decider.agent.host.serverId})`;
+        if (isolation.mode === "worktree") err(`${at} does not work with \`isolation: { mode: worktree }\`: the run's worktree is on the plugin's own disk`);
+        if (singleton) err(`${at} does not work in a singleton: its batches share one local workspace`);
+      }
       const host = stepHost(step);
       if (step.kind !== "agent" || !host) continue;
       const at = `step "${step.id}": \`host\` (${host.serverId})`;

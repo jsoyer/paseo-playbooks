@@ -205,7 +205,12 @@ tiers:
 
 Refused when the playbook loads: a `host` in an inline `agent` block or in `providers.fallback`; a tier whose targets do not all name the same host; and a
 step with a `host` in a playbook with `isolation: { mode: worktree }` or a singleton, with a `readonly` role, after a plan review, or with
-`pacing: { on_hold: fallback }`. A manager, a gate decider and a Project Playbooks Manager cannot use such a tier.
+`pacing: { on_hold: fallback }`. A manager and a Project Playbooks Manager cannot use such a tier.
+
+A gate's role decider can (not with worktree isolation or in a singleton). It decides with one fenced `json` block (`decision`, `comment`) at the
+end of its message. Anything unclear is asked once more, then goes to a human, as does a gate whose host is lost, whose decider
+asks for a permission (give its tier a `mode` that does not ask), or that got no decision within an hour. It judges the checkout on its host, not the
+run's. As for a local decider, `readonly` is an instruction in its prompt: the plugin does not check that it edits nothing.
 
 A tier may also be a list of targets (`provider`, `model`, `mode`, `thinking` each): the first is the
 primary, the rest are fallbacks. When a step agent's turn fails because its provider is out of tokens

@@ -168,10 +168,12 @@ steps:
     expect(await hostOf(one("{ name: implementer, agent: { tier: gpu }, reentry: { reuse_agent: false } }"))).toEqual(HOST);
   });
 
-  it("the manager, a gate's decider and the Project Playbooks Manager", async () => {
+  it("the manager and the Project Playbooks Manager; a gate's decider only without worktrees and singletons", async () => {
     expect(await errorsOf(one("{ name: implementer }"), `${TIERS}manager: { tier: gpu }\n`)).toMatch(/manager: a Playbook Manager runs on the plugin's own daemon and its tier "gpu" has a `host`/);
-    const gate = 'title: P\nsteps:\n  - id: ok\n    gate: { question: "Ship?", decider: { by: role, role: reviewer, agent: { tier: gpu } } }\n';
-    expect(await errorsOf(gate)).toMatch(/a gate's decider runs on the plugin's own daemon/);
+    const gate = (head = "") => `title: P\n${head}steps:\n  - id: ok\n    gate: { question: "Ship?", decider: { by: role, role: reviewer, agent: { tier: gpu } } }\n`;
+    expect((await load(gate())).playbook!.steps[0]!.decider!.agent!.host).toEqual(HOST);
+    expect(await errorsOf(gate("isolation: { mode: worktree }\n"))).toMatch(/step "ok": its decider's `host` \(srv_gpu\) does not work with `isolation: \{ mode: worktree \}`/);
+    expect(await errorsOf(gate("singleton: {}\n"))).toMatch(/decider's `host` \(srv_gpu\) does not work in a singleton/);
     const dir = await dirWith({ "project_manager/project_manager.yaml": "project_playbooks_manager: { tier: gpu, subagents: { tier: gpu } }\n" }, TIERS);
     const errors = (await loadProjectPlaybooksManager(dir)).errors.join("\n");
     expect(errors).toMatch(/a Project Playbooks Manager runs on the plugin's own daemon/);

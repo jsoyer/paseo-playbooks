@@ -82,13 +82,14 @@ import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDecid
 import { fullPromptMaterial, stepPromptDelta, type StepPromptMaterial } from "./step-prompt-delta";
 import { askHumanText, choicesOfGate, describeCondition, isDeferred, isTracked, managerQuestionAnswer, needsReview, waitsForHuman } from "../shared/gates";
 import { PERMISSION_POLICY_BY } from "./engine";
-import { isUnstartedAttempt, stepHost, HOSTED_RUN_VERSION, unstartedAttemptId, type BranchCheck, type StepHost } from "../shared/types";
-import { REMOTE_RESULT_RULE, remoteReportReminder, remoteSilenceReminder, remoteStepSystemPrompt } from "./prompts";
+import { isUnstartedAttempt, stepHost, HOSTED_RUN_VERSION, unstartedAttemptId, type BranchCheck, type GateChoice, type Role, type StepHost, type Usage } from "../shared/types";
+import { REMOTE_RESULT_RULE, remoteDeciderPrompt, remoteDeciderSystemPrompt, remoteReportReminder, remoteSilenceReminder, remoteStepSystemPrompt } from "./prompts";
 import { finalAssistantText, finalMessageCut, parseRemoteResult, type RemoteResult } from "./remote-result";
 import { branchNameProblem } from "./branch-name";
 import { HostUnreachableError, lostConnection, neverSent, StepHosts, withinDeadline } from "./step-hosts";
 import { hostText } from "./host-text";
 import { oneTimeRule, DENY_MESSAGE, describePermission, describeQuestion, policyText, type PermissionRequestLike } from "./permissions";
+import { RemoteDeciders } from "./remote-deciders";
 import { gateHost, RemotePermissions, type RemoteRequest } from "./remote-permissions";
 import { renderTemplate, templateRefs } from "../shared/vars";
 import { Backoff, describeRemovalError } from "./backoff";
@@ -830,6 +831,7 @@ export class Runtime {
   /** Steps (`runId/stepId`) the plugin starts once the step that edits their checkout, the value, has ended. */
   private readonly checkoutWaits = new Map<string, string>();
   private readonly remotePermissions: RemotePermissions;
+  private readonly remoteDeciders: RemoteDeciders;
   /** Prompts sent to each agent on another host: `count` changes when one leaves and when it arrived, `open` are on their way. */
   private readonly remoteSends = new Map<string, { count: number; open: number }>();
   /** Turns of agents on another host that are being recorded: a nudge waits for that. */
@@ -924,7 +926,7 @@ export class Runtime {
 
   constructor(
     private readonly store: RunStore,
-    private readonly options: { dataDir?: string; /** Tests: between two reads of a remote step agent that failed (default 5 s). */ remoteRetryMs?: number; /** Tests: how long a host may stay out of reach while its agent works (default 5 min). */ remoteGiveUpMs?: number; /** Tests: the pauses before a step is started again whose host did not take it. */ remoteStartPausesMs?: readonly number[]; /** Tests: how long a host may take to create an agent (default 2 min). */ remoteCreateMs?: number; /** Tests: between two looks at the subagents of a remote step agent (default 15 s). */ remoteScanMs?: number; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; stepReadinessMs?: number; workspaceRetryDelaysMs?: readonly number[] } = {},
+    private readonly options: { dataDir?: string; /** Tests: how long a gate decider on another host may take. */ remoteDeciderMs?: number; /** Tests: between two reads of a remote step agent that failed (default 5 s). */ remoteRetryMs?: number; /** Tests: how long a host may stay out of reach while its agent works (default 5 min). */ remoteGiveUpMs?: number; /** Tests: the pauses before a step is started again whose host did not take it. */ remoteStartPausesMs?: readonly number[]; /** Tests: how long a host may take to create an agent (default 2 min). */ remoteCreateMs?: number; /** Tests: between two looks at the subagents of a remote step agent (default 15 s). */ remoteScanMs?: number; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; stepReadinessMs?: number; workspaceRetryDelaysMs?: readonly number[] } = {},
     private readonly discovery?: StepDiscovery,
   ) {
     const dir = options.dataDir ?? path.dirname(store.dir);
@@ -946,6 +948,42 @@ export class Runtime {
       giveUp: (runId, stepId, agentId, why) => this.recordRemoteEnd(agentId, () => this.failRemoteStep(runId, stepId, agentId, why)),
       confirmMs: options.remoteRetryMs,
       scanMs: options.remoteScanMs,
+    });
+    this.remoteDeciders = new RemoteDeciders({
+      store,
+      stopping: () => this.disposed,
+      read: (host, agentId) => this.readRemoteTurn(host, agentId, () => undefined),
+      send: async (host, agentId, prompt) => this.hosts.api(host).then((api) => api.agents.ref(agentId).send(prompt)).then(() => true, () => false),
+      recordUsage: async (runId, gateId) => {
+        const gate = this.store.get(runId)?.gates.find((candidate) => candidate.id === gateId);
+        if (gate?.remoteDecider && gate.deciderAgentId) {
+          await this.recordRemoteUsage({ runId, host: gate.remoteDecider.host, agentId: gate.deciderAgentId, kind: "decider", stepId: gate.stepId, role: gate.decider.role ?? null, attempt: null }, (run, add) => {
+            const live = run.gates.find((candidate) => candidate.id === gateId);
+            if (live) live.usage = add(live.usage);
+          });
+        }
+      },
+      decide: (agentId, decision) => this.reportGateDecision(agentId, decision).then(() => null, (error: unknown) => {
+        if (error instanceof UserError || error instanceof engine.EngineError) return hostText(error.message, HOST_ERROR_MAX);
+        throw error;
+      }),
+      escalate: (runId, gateId, reason) => this.escalate(runId, gateId, reason),
+      finish: async (runId, gateId, agentId) => {
+        const run = this.store.get(runId);
+        const gate = run?.gates.find((candidate) => candidate.id === gateId);
+        if (!run || !gate?.remoteDecider || this.stoppedDeciders.has(agentId) || engine.stepDef(run, gate.stepId).archiveAgents === false) return;
+        this.stoppedDeciders.add(agentId);
+        await this.stopRemoteAgent(agentId, { host: gate.remoteDecider.host, runId }, true);
+      },
+      reminder: (runId, gateId, problem) => {
+        const run = this.store.get(runId)!;
+        const gate = run.gates.find((candidate) => candidate.id === gateId)!;
+        // The gate again: after a restart of the plugin the first message may never have been sent.
+        return `[playbooks] Your turn ended without a usable decision for gate "${gateId}": ${problem}.\n\n${remoteDeciderPrompt(run, gate, choicesOfGate(gate, engine.stepDef(run, gate.stepId)))}`;
+      },
+      pause: () => this.remotePause(),
+      giveUpMs: options.remoteGiveUpMs ?? REMOTE_GIVE_UP_MS,
+      limitMs: options.remoteDeciderMs,
     });
     this.usageLedger = new UsageLedger(path.join(dir, "agent-usage.json"));
     this.usageLog = new UsageLogWriter(path.join(dir, USAGE_DIR));
@@ -2497,6 +2535,15 @@ export class Runtime {
       if (!isActive(run) || isPaused(run) || isPipeline(run)) continue;
       for (const gate of run.gates) {
         if (gate.status !== "pending" || gate.decider.by !== "role" || gate.deciderAgentId || gate.escalated !== null) continue;
+        if (this.deciderHost(run, gate)) {
+          // Beside the tick, which does not wait for another host.
+          if (!this.startingDeciders.has(`${run.id}/${gate.id}`)) {
+            void this.startDecider(run.id, gate.id)
+              .catch((error: unknown) => (this.disposed ? undefined : this.escalate(run.id, gate.id, `its agent could not start: ${hostText(errorText(error), HOST_ERROR_MAX)}`)))
+              .catch((error: unknown) => console.error(`[playbooks] could not leave gate ${gate.id} of ${run.id} to a human:`, errorText(error)));
+          }
+          continue;
+        }
         await this.startDecider(run.id, gate.id).catch((error: unknown) => this.escalate(run.id, gate.id, `its agent could not start: ${errorText(error)}`));
       }
     }
@@ -2527,6 +2574,8 @@ export class Runtime {
     const role = run.playbook.roles[gate.decider.role ?? ""];
     if (!role) throw new UserError(`role "${gate.decider.role}" is not in the run's playbook`);
     const choices = choicesOfGate(gate, engine.stepDef(run, gate.stepId));
+    const host = this.deciderHost(run, gate);
+    if (host) return this.dispatchRemoteDecider(run, gate, role, choices, host);
     const config = await this.stepAgentConfig(run, { id: gate.stepId, agent: gate.decider.agent ?? role.agent }, GATE_TOOL_NAMES);
     guardDecider(this.store.get(runId)!, gate, null);
     const agent = await this.api()
@@ -2548,6 +2597,45 @@ export class Runtime {
       throw error;
     }
     await agent.send(gateDeciderPrompt(run, gate, choices));
+  }
+
+  /** The other host a gate's role decider runs on; null for the plugin's own daemon. */
+  private deciderHost(run: Run, gate: Gate): StepHost | null {
+    return (gate.decider.agent ?? run.playbook.roles[gate.decider.role ?? ""]?.agent)?.host ?? null;
+  }
+
+  /** `dispatchDecider` on another host. It has no tools of the plugin: its decision is read from its conversation. */
+  private async dispatchRemoteDecider(run: Run, gate: Gate, role: Role, choices: GateChoice[], host: StepHost): Promise<void> {
+    if (run.planningOnly) throw new UserError("Planning only: a decider on another host is not guarded");
+    const agentSettings = gate.decider.agent ?? role.agent ?? {};
+    const step = { ...engine.stepDef(run, gate.stepId), agent: agentSettings, route: undefined };
+    const { targets, free, blocks } = await this.remoteTargets(run, step, host);
+    const target = free ?? targets[0]!;
+    await this.noteHostUsageSkips(run, step, host, targets.slice(0, targets.indexOf(target)).flatMap((candidate) => {
+      const block = blocks.get(targetName(candidate));
+      return block ? [{ name: targetName(candidate), block }] : [];
+    }));
+    const config = await this.hosts.repeatable(host, (api) => this.remoteStepConfig(run, step, api, target));
+    const agent = await this.createRemoteAgent(run.id, host, {
+      config: withCodexQuestionGuidance({ ...config, systemPrompt: remoteDeciderSystemPrompt(run.playbook, gate, role, choices, host) }),
+      title: `${run.playbook.title} · ${role.title} · ${gate.id}`,
+      labels: { [RUN_LABEL]: run.id, [GATE_LABEL]: gate.id },
+    });
+    try {
+      await this.store.mutate(run.id, (current) => {
+        const live = current.gates.find((candidate) => candidate.id === gate.id);
+        if (!isActive(current) || live?.status !== "pending" || live.escalated !== null || live.deciderAgentId) throw new UserError("the gate no longer waits for a decider");
+        engine.startGateDecider(current, gate.id, agent.id, nowIso());
+        live.remoteDecider = { host, since: nowIso() };
+      });
+      await agent.send(remoteDeciderPrompt(run, gate, choices)).catch((error: unknown) => {
+        throw new UserError(hostFailure(host, "did not take the question", error));
+      });
+    } catch (error) {
+      if (!this.disposed) await this.stopRemoteAgent(agent.id, { host, runId: run.id }, true);
+      throw error;
+    }
+    this.remoteDeciders.watch(run.id, gate.id, agent.id);
   }
 
   /** report_gate_decision: the role decider picks a choice, or leaves the gate to a human. */
@@ -2632,6 +2720,11 @@ export class Runtime {
   private async reconcileDeciders(runId: string): Promise<void> {
     for (const gate of this.store.get(runId)?.gates ?? []) {
       if (gate.status !== "pending" || !gate.deciderAgentId || gate.escalated !== null) continue;
+      if (gate.remoteDecider) {
+        // This restart did not cut its turn: wait for it again, or read what it decided meanwhile.
+        this.remoteDeciders.watch(runId, gate.id, gate.deciderAgentId);
+        continue;
+      }
       const agent = await this.api().agents.ref(gate.deciderAgentId).refresh().catch(() => null);
       if (agent?.agent.status === "running") continue;
       if (!agent || agent.agent.archivedAt) {
@@ -6645,17 +6738,21 @@ export class Runtime {
   /** Creates the agent in a workspace opened on the host's `cwd`: top-level there (a parent on another host is not linked), with the run's labels. */
   private async createRemoteStepAgent(run: Run, step: Step, host: StepHost, attemptNo: number, config: AgentConfig) {
     const role = run.playbook.roles[step.role!]!;
+    return this.createRemoteAgent(run.id, host, {
+      config: withCodexQuestionGuidance({ ...config, systemPrompt: remoteStepSystemPrompt(run.playbook, step, role, host) }),
+      title: `${run.playbook.title} · ${role.title} #${attemptNo}`,
+      labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: step.id, "playbooks/attempt": String(attemptNo) },
+    });
+  }
+
+  private async createRemoteAgent(runId: string, host: StepHost, options: { config: AgentConfig; title: string; labels: Record<string, string> }) {
     try {
       const workspace = await this.hosts.repeatable(host, (api) => withinDeadline(api.workspaces.open({ cwd: host.cwd }), REMOTE_OPEN_MS, host.serverId, `open ${host.cwd}`));
       // Never repeated: when the connection is lost here, the agent may exist. One that is created after the deadline has no attempt.
-      const creating = workspace.agents.create({
-        config: withCodexQuestionGuidance({ ...config, systemPrompt: remoteStepSystemPrompt(run.playbook, step, role, host) }),
-        title: `${run.playbook.title} · ${role.title} #${attemptNo}`,
-        labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: step.id, "playbooks/attempt": String(attemptNo) },
-      });
-      const agent = await withinDeadline(creating, this.options.remoteCreateMs ?? REMOTE_CREATE_MS, host.serverId, "create the agent", (late) => void (this.isUsableRemoteId(late.id) && this.stopRemoteAgent(late.id, { host, runId: run.id }, true)));
+      const creating = workspace.agents.create(options);
+      const agent = await withinDeadline(creating, this.options.remoteCreateMs ?? REMOTE_CREATE_MS, host.serverId, "create the agent", (late) => void (this.isUsableRemoteId(late.id) && this.stopRemoteAgent(late.id, { host, runId }, true)));
       if (!this.isUsableRemoteId(agent.id)) throw new Error("it gave the agent an id that is not valid or that another agent of a run has");
-      this.remoteAgents.set(agent.id, { host, runId: run.id });
+      this.remoteAgents.set(agent.id, { host, runId });
       return agent;
     } catch (error) {
       throw new RemoteStepError(hostFailure(host, `could not start an agent in ${host.cwd}`, error));
@@ -6789,6 +6886,8 @@ export class Runtime {
           if (attempt.host && (attempt.agentId === agentId || attempt.agents.some((agent) => agent.agentId === agentId))) return { host: attempt.host, runId: run.id };
         }
       }
+      const gate = run.gates.find((candidate) => candidate.remoteDecider && candidate.deciderAgentId === agentId);
+      if (gate) return { host: gate.remoteDecider!.host, runId: run.id };
     }
     return null;
   }
@@ -7071,7 +7170,13 @@ export class Runtime {
     const result = turnEnd === "completed" ? parseRemoteResult(text) : null;
     const assessed = result?.ok ? await this.assessRemoteResult(runId, stepId, agentId, result) : null;
     if (!this.remoteAttempt(runId, stepId, agentId)) return;
-    if (turnEnd !== "lost") await this.recordRemoteUsage(runId, stepId, agentId);
+    const spent = this.remoteAttempt(runId, stepId, agentId);
+    if (turnEnd !== "lost" && spent) {
+      await this.recordRemoteUsage({ runId, host: spent.host, agentId, kind: "step", stepId, role: engine.stepDef(this.store.get(runId)!, stepId).role ?? null, attempt: spent }, (run, add) => {
+        const last = run.steps[stepId]?.attempts.find((candidate) => candidate.n === spent.n);
+        if (last) last.usage = add(last.usage);
+      });
+    }
     if (!this.remoteAttempt(runId, stepId, agentId)) return;
     if (this.promptedSince(agentId, sent)) return this.watchRemoteStep(runId, stepId, agentId);
     await this.recordRemoteEnd(agentId, async () => {
@@ -9398,21 +9503,20 @@ export class Runtime {
     }
   }
 
-  /** `recordUsage` for the agent of a step on another host, whose turn end is no event here. Marked with the host: it is that host's quota. */
-  private async recordRemoteUsage(runId: string, stepId: string, agentId: string): Promise<void> {
-    const attempt = this.remoteAttempt(runId, stepId, agentId);
-    if (!attempt) return;
-    const { host, n } = attempt;
+  /** `recordUsage` for an agent on another host, whose turn end is no event here. Marked with the host: it is that host's quota. */
+  private async recordRemoteUsage(
+    { runId, host, agentId, kind, stepId, role, attempt }: { runId: string; host: StepHost; agentId: string; kind: "step" | "decider"; stepId: string; role: string | null; attempt: Attempt | null },
+    save: (run: Run, add: (usage: Usage | null | undefined) => Usage) => void,
+  ): Promise<void> {
     try {
       const read = this.hosts.api(host).then((api) => api.agents.ref(agentId).refresh());
       const agent = (await withinDeadline(read, REMOTE_USAGE_MS, host.serverId, "say what its agent spent"))?.agent;
       const reading = remoteReading(agent?.lastUsage);
       if (!agent || !reading) return;
       const run = this.store.get(runId)!;
-      const role = engine.stepDef(run, stepId).role ?? null;
       const name = (value: unknown) => (typeof value === "string" && value ? hostText(value, 200) : null);
       const [provider, model] = [name(agent.provider), name(agent.model)];
-      const delta = await this.usageLedger.record(agentId, { title: name(agent.title) ?? "", kind: "step", role, model: [provider, model].filter(Boolean).join("/") || null, runId, host: host.serverId }, reading);
+      const delta = await this.usageLedger.record(agentId, { title: name(agent.title) ?? "", kind, role, model: [provider, model].filter(Boolean).join("/") || null, runId, host: host.serverId }, reading);
       void this.usageLog.append({
         v: 1,
         ts: nowIso(),
@@ -9422,21 +9526,18 @@ export class Runtime {
         runId,
         playbook: run.playbook.id,
         step: stepId,
-        attempt: n,
+        attempt: attempt?.n ?? null,
         role,
-        tier: attempt.tier ?? null,
+        tier: attempt?.tier ?? null,
         provider,
         model,
-        kind: "step",
+        kind,
         delta: { input: delta.inputTokens ?? 0, cacheRead: delta.cachedInputTokens ?? 0, cacheWrite: null, output: delta.outputTokens ?? 0 },
         contextUsed: delta.contextWindowUsedTokens ?? 0,
         costUsd: delta.costUsd,
-        retry: attempt.retry ?? null,
+        retry: attempt?.retry ?? null,
       });
-      await this.store.mutate(runId, (current) => {
-        const last = current.steps[stepId]?.attempts.find((candidate) => candidate.n === n);
-        if (last) last.usage = addUsage(last.usage, delta);
-      });
+      await this.store.mutate(runId, (current) => save(current, (usage) => addUsage(usage, delta)));
     } catch (error) {
       console.error(`[playbooks] could not record usage of ${agentId} on its host:`, hostText(errorText(error)));
     }

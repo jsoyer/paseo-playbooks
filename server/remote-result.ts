@@ -54,23 +54,25 @@ function finalMessage(entries: ReadonlyArray<Entry>): { parts: string[]; bounded
  * closed starts over: a block left open earlier does not swallow a later one. A fence quoted in a JSON string never ends the block,
  * since such a string cannot hold a line break.
  */
-function lastJsonBlock(text: string): { block: string | null; rest: string } {
+function lastJsonBlock(text: string): { block: string | null; /** How many there are. */ count: number; rest: string; /** What follows the block. */ after: string } {
   let block: string | null = null;
   let open: { at: number; from: number } | null = null;
   let done = 0;
+  let count = 0;
   const rest: string[] = [];
   for (const match of text.matchAll(FENCE)) {
     const info = match[1]!.trimEnd();
     if (info === "json") open = { at: match.index, from: match.index + match[0].length };
     else if (open && info === "") {
       block = text.slice(open.from, match.index);
+      count += 1;
       rest.push(text.slice(done, open.at));
       done = match.index + match[0].length;
       open = null;
     }
   }
   rest.push(text.slice(done));
-  return { block, rest: rest.join("") };
+  return { block, count, rest: rest.join(""), after: text.slice(done) };
 }
 
 /** Reads the last fenced `json` block of a message as a step result. Whether the step accepts it is checked by the engine. */
@@ -96,4 +98,29 @@ export function parseRemoteResult(message: string | null): RemoteResult {
   if (size > OUTPUTS_MAX) return { ok: false, error: `the \`outputs\` take ${size} characters, more than ${OUTPUTS_MAX}: push large results on your branch and give their path` };
   const summary = parsed.data.summary?.trim().slice(0, SUMMARY_MAX) || rest.trim().slice(0, TEXT_SUMMARY_MAX) || outcome.slice(0, TEXT_SUMMARY_MAX);
   return { ok: true, report: { outcome, summary, outputs }, branch: parsed.data.branch };
+}
+
+const RemoteDecisionSchema = z.object({ decision: z.string().min(1).max(200), comment: z.string().refine((text) => text.trim() !== "", "give your reason") });
+const COMMENT_MAX = 2_000;
+
+export type RemoteDecision = { ok: true; decision: { decision: string; comment: string } } | { ok: false; error: string };
+
+/**
+ * The decision of a gate's decider on another host. Stricter than a step's result, since it stands for a human's: the block must be the
+ * only one and the end of the message, so that one that was only quoted decides nothing. Whether the gate has that choice is checked by the engine.
+ */
+export function parseRemoteDecision(message: string | null): RemoteDecision {
+  const { block, count, after } = lastJsonBlock((message ?? "").slice(-TEXT_MAX));
+  if (block === null) return { ok: false, error: "your last message has no fenced `json` block" };
+  if (count > 1) return { ok: false, error: `your last message has ${count} \`json\` blocks, and only one can be your decision` };
+  if (after.trim() !== "") return { ok: false, error: "your last message goes on after its `json` block" };
+  let value: unknown;
+  try {
+    value = JSON.parse(block);
+  } catch {
+    return { ok: false, error: "the `json` block is not valid JSON" };
+  }
+  const parsed = RemoteDecisionSchema.safeParse(value);
+  if (!parsed.success) return { ok: false, error: hostText(`the \`json\` block is not a decision (${parsed.error.issues.slice(0, 5).map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`).join("; ")})`, 1_000) };
+  return { ok: true, decision: { decision: parsed.data.decision, comment: hostText(parsed.data.comment.trim(), COMMENT_MAX) } };
 }
