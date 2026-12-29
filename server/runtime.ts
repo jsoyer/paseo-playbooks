@@ -89,7 +89,7 @@ import { branchNameProblem } from "./branch-name";
 import { findPrompt, owedPrompt, type OwedPrompt } from "./remote-prompts";
 import { HostUnreachableError, lostConnection, neverSent, refusedByHost, StepHosts, withinDeadline } from "./step-hosts";
 import { hostJson, hostText } from "./host-text";
-import { appliedRule, oneTimeRule, DENY_MESSAGE, describePermission, describeQuestion, policyText, remoteDenyMessage, strictestPolicy, type PermissionRequestLike } from "./permissions";
+import { appliedRule, oneTimeRule, DENY_MESSAGE, describeHostedPermission, describePermission, describeQuestion, policyText, remoteDenyMessage, strictestPolicy, type PermissionRequestLike } from "./permissions";
 import { labelled, listRemoteAgents } from "./remote-agents";
 import { RemoteDeciders } from "./remote-deciders";
 import { gateHost, RemotePermissions, requestView, type RemoteRequest } from "./remote-permissions";
@@ -1667,13 +1667,13 @@ export class Runtime {
     if (this.permissionsHandled.has(key)) return;
     this.permissionsHandled.add(key);
     const applied = strictestPolicy(run.playbook.permissions);
-    const text = describePermission({ ...request, name: hostText(request.name, 100) }, `${who} ${agentId.slice(0, 8)}`);
+    const text = describeHostedPermission({ ...request, name: hostText(request.name, 100) }, `${who} ${agentId.slice(0, 8)}`, { host: "the plugin's own daemon", directory: null, note: "this agent's own: the request gives none" });
     const summary = hostText(text.summary);
     try {
       const rule = appliedRule(request, applied);
       if (applied.policy === "escalate" && rule === undefined) {
         const opened = await this.store.mutate(run.id, (current) => {
-          const { details, partial } = requestView(text.details, "");
+          const { details, partial } = requestView(text.details, "", text.unreadable);
           const gate = engine.openPermissionGate(current, { stepId, agentId, requestId: request.id, ...text, summary, details }, nowIso());
           if (gate) Object.assign(gate.permission!, { here: true, ...(partial ? { partial } : {}) });
           if (gate) engine.noteEvent(current, "permission_escalated", stepId, `${summary} (${applied.text}) → gate ${gate.id}`, nowIso());

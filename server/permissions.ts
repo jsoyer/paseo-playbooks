@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { DEFAULT_PERMISSION_POLICY, type PermissionPolicy, type PermissionRule, type PlaybookPermissions } from "../shared/types";
 import { GATE_SUMMARY_MAX } from "../shared/gates";
+import { hostJson, isPlainText } from "./host-text";
 
 /** The part of an agent's permission request the plugin reads. */
 export interface PermissionRequestLike {
@@ -35,6 +36,40 @@ export function describePermission(request: PermissionRequestLike, who: string):
     summary: summary.length > GATE_SUMMARY_MAX ? `${summary.slice(0, GATE_SUMMARY_MAX - 1)}…` : summary,
     details: [`Agent: ${who}.`, `Tool: ${request.name}.`, what ? `Command or target:\n${what}` : "", request.description && request.description !== what ? request.description : ""].filter(Boolean).join("\n\n"),
   };
+}
+
+/** Names under which a request may give its directory, in the order they are looked for. */
+const DIRECTORY_FIELDS = ["cwd", "workdir", "working_directory", "workingDirectory"];
+
+/**
+ * `describePermission` for an agent that works for a step on another host. A human allows what may run on another machine, so it also says
+ * where, and every parameter the usual text leaves out: each as JSON on one line, so none is changed or can look like another line.
+ * `where.directory`: the one it runs in when the request gives none, with `where.note` saying whose it is. `unreadable`: something could not be written out.
+ */
+export function describeHostedPermission(request: PermissionRequestLike, who: string, where: { host: string; directory: string | null; note: string }): ReturnType<typeof describePermission> & { unreadable: boolean } {
+  const text = describePermission(request, who);
+  const what = target(request);
+  let unreadable = false;
+  const json = (value: unknown) => {
+    try {
+      return hostJson(value) ?? "(cannot be shown)";
+    } catch {
+      unreadable = true;
+      return "(cannot be shown)";
+    }
+  };
+  const fields = (["detail", "input"] as const).flatMap((part) => {
+    const value = request[part];
+    if (value === undefined || value === null) return [];
+    if (typeof value !== "object" || Array.isArray(value)) return [{ path: part as string, name: "", value: value as unknown }];
+    return Object.entries(value).filter(([, entry]) => entry !== undefined && entry !== null).map(([name, entry]) => ({ path: `${part}.${/^[\w-]{1,60}$/.test(name) ? name : json(name)}`, name, value: entry as unknown }));
+  });
+  const directory = DIRECTORY_FIELDS.flatMap((name) => fields.filter((field) => field.name === name && typeof field.value === "string" && field.value.trim() !== ""))[0]?.value;
+  const others = fields.filter(({ name, value }) => !(typeof value === "string" && value.trim() === what && isPlainText(value)) && !(DIRECTORY_FIELDS.includes(name) && value === directory))
+    .map(({ path, value }) => `- ${path}: ${json(value)}`);
+  const place = directory !== undefined ? `${json(directory)} (given by the request)` : where.directory === null ? where.note : `${json(where.directory)} (${where.note})`;
+  const [agent, tool, ...rest] = text.details.split("\n\n");
+  return { ...text, unreadable, details: [agent!, tool!, `Host: ${where.host}.`, `Directory: ${place}.`, ...rest, others.length > 0 ? `Other parameters:\n${others.join("\n")}` : ""].filter(Boolean).join("\n\n") };
 }
 
 /** What a denied agent reads. */

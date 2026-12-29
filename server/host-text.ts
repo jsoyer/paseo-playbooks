@@ -6,6 +6,11 @@ export function hostJson(value: unknown): string {
   return JSON.stringify(value).replace(UNSEEN, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
+/** Whether a text shows all it holds: no invisible character but line breaks and tabs. */
+export function isPlainText(text: string): boolean {
+  return text.replace(/[\n\t]/g, "").search(UNSEEN) === -1;
+}
+
 /**
  * Text another host gives (an error, a name, an id) on one line and cut, before it goes into the run's history, a prompt or a message
  * to the manager: it must not fill them, nor start a line that reads like one of the plugin's own.

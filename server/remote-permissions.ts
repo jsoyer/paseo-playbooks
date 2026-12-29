@@ -4,7 +4,7 @@ import { isActive } from "../shared/types";
 import * as engine from "./engine";
 import { REMOTE_REQUEST_MAX } from "../shared/gates";
 import { hostText } from "./host-text";
-import { appliedRemotePolicy, appliedRule, describePermission, permissionResponse, strictestPolicy, remoteDenyMessage, type PermissionRequestLike } from "./permissions";
+import { appliedRemotePolicy, appliedRule, describeHostedPermission, permissionResponse, strictestPolicy, remoteDenyMessage, type PermissionRequestLike } from "./permissions";
 import { listRemoteAgents, subagentsOf } from "./remote-agents";
 import type { StepHosts } from "./step-hosts";
 import type { RunStore } from "./store";
@@ -72,8 +72,8 @@ const within = (parts: string) => {
 };
 
 /** What a gate shows of a request: all of it, or its start and end with a line that says how much is missing. A human must not allow what they cannot see. */
-export function requestView(details: string, where: string): { details: string; partial?: true } {
-  if (details.length < REMOTE_REQUEST_MAX) return { details };
+export function requestView(details: string, where: string, unreadable = false): { details: string; partial?: true } {
+  if (details.length < REMOTE_REQUEST_MAX) return unreadable ? { partial: true, details: `This request cannot be shown whole, so it cannot be allowed here. Deny it, or answer it in the agent's conversation ${where}.\n\n${details}` } : { details };
   const [start, end] = [details.slice(0, 10_000), details.slice(-8_000)];
   const missing = details.length - start.length - end.length;
   return { partial: true, details: `This request is too long to be shown whole, so it cannot be allowed here. Deny it, or answer it in the agent's conversation ${where}.\n\n${start}\n\n[${missing} characters not shown]\n\n${end}` };
@@ -194,7 +194,8 @@ export class RemotePermissions {
     const here = agentId !== rootId && await this.runtime.hosts.isOwnDaemon(attempt.host.serverId).catch(() => true);
     const applied = (here ? strictestPolicy : appliedRemotePolicy)(store.get(runId)!.playbook.permissions);
     // One line, cut: the name goes into the history and the panel's list. The gate's details show the request itself.
-    const text = describePermission({ ...request, name: hostText(request.name, 100) }, `${agentId === rootId ? "" : "a subagent of the "}step agent of "${stepId}" ${agentId.slice(0, 8)}`);
+    const text = describeHostedPermission({ ...request, name: hostText(request.name, 100) }, `${agentId === rootId ? "" : "a subagent of the "}step agent of "${stepId}" ${agentId.slice(0, 8)}`,
+      { host: JSON.stringify(attempt.host.serverId), directory: attempt.host.cwd, note: `the step's: the request gives none${agentId === rootId ? "" : ", and this subagent may work elsewhere"}` });
     const summary = hostText(text.summary);
     const rule = appliedRule(request, applied);
     const again = this.unconfirmed.get(key);
@@ -206,7 +207,7 @@ export class RemotePermissions {
         const raised = { stepId, serverId: attempt.host.serverId, agentId, requestId: request.id, fingerprint: requestFingerprint(request) };
         if (engine.openGateOf(run, raised)) return null;
         if (this.forHuman(run, stepId, attempt) >= HUMAN_REQUESTS_MAX) return "too many";
-        const gate = engine.openRemotePermissionGate(run, { ...raised, root: rootId, ...text, summary, ...requestView(text.details, `on host "${attempt.host.serverId}"`) }, now());
+        const gate = engine.openRemotePermissionGate(run, { ...raised, root: rootId, ...text, summary, ...requestView(text.details, `on host "${attempt.host.serverId}"`, text.unreadable) }, now());
         if (gate) engine.noteEvent(run, "permission_escalated", stepId, `${summary} (${applied.text}) → gate ${gate.id}`, now());
         return gate;
       });

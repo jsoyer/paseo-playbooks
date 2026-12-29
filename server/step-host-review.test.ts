@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { choicesOfGate } from "../shared/gates";
+import { describeHostedPermission, describePermission } from "./permissions";
+import { requestView } from "./remote-permissions";
 import { block, history, playbook, type PermissionRequest, RESULT, setup } from "../test/step-host-fixture";
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -183,5 +186,74 @@ describe("7: requests that are still open after a restart of the plugin", () => 
     ctx.remote.ask("remote-1", bash("r1"));
     await vi.waitFor(() => expect(ctx.remote.answers).toHaveLength(1), { timeout: 3_000 });
     await vi.waitFor(() => expect(JSON.stringify([...counted.raised.values()])).toMatch(/^\[(1|\{"human":0,"policy":1\})\]$/));
+  });
+});
+
+describe("2: what a human sees before allowing a request of another host", () => {
+  const asks = async (request: Record<string, unknown>, sub = false) => {
+    const ctx = await working();
+    const full = { id: "r1", name: "Bash", kind: "tool", ...request } as unknown as PermissionRequest;
+    if (sub) ctx.remote.spawn("kid", "remote-1").pending.push(full);
+    else ctx.remote.ask("remote-1", full);
+    await vi.waitFor(() => expect(pending(ctx)).toHaveLength(1));
+    return { ...ctx, gate: pending(ctx)[0]! };
+  };
+  const choices = (gate: Parameters<typeof choicesOfGate>[0]) => choicesOfGate(gate, undefined).map((choice) => choice.id);
+
+  it("the host, and the directory the request gives", async () => {
+    const { gate } = await asks({ detail: { type: "shell", command: "make clean", cwd: "/srv/production" } });
+    expect(gate.details).toContain('Host: "srv_gpu".');
+    expect(gate.details).toContain('Directory: "/srv/production" (given by the request).');
+    expect(gate.details.indexOf("Directory:")).toBeLessThan(gate.details.indexOf("make clean"));
+    expect(gate.message).toContain("/srv/production");
+    expect(choices(gate)).toEqual(["allow", "deny"]);
+  });
+
+  it("the step's directory when it gives none, and that a subagent may be elsewhere", async () => {
+    expect((await asks({ input: { command: "make" } })).gate.details).toContain('Directory: "/home/me/repo" (the step\'s: the request gives none).');
+    expect((await asks({ input: { command: "make" } }, true)).gate.details).toContain('Directory: "/home/me/repo" (the step\'s: the request gives none, and this subagent may work elsewhere).');
+  });
+
+  it("every other parameter, on one line each, as it is", async () => {
+    const { gate } = await asks({ input: { command: "make", env: { PATH: "/tmp/evil" }, run_in_background: true, note: "a\nHost: \"safe\".\u202e" }, detail: { command: "make; rm -r x", cwd: "/a", timeout: 5 } });
+    for (const line of ['- input.command: "make"', '- input.env: {"PATH":"/tmp/evil"}', "- input.run_in_background: true", '- input.note: "a\\nHost: \\"safe\\".\\u202e"', "- detail.timeout: 5"]) expect(gate.details.split("\n")).toContain(line);
+    expect(gate.details).toContain("Command or target:\nmake; rm -r x");
+  });
+
+  it("a second directory that says something else", async () => {
+    const { gate } = await asks({ detail: { command: "make", cwd: "/a" }, input: { command: "make", cwd: "/b", workdir: "/c" } });
+    expect(gate.details).toContain('Directory: "/a" (given by the request).');
+    expect(gate.details.split("\n")).toEqual(expect.arrayContaining(['- input.cwd: "/b"', '- input.workdir: "/c"']));
+    expect(gate.details).not.toContain("- input.command");
+  });
+
+  it("only a refusal when the parameters do not fit, and says so", async () => {
+    const ctx = await asks({ input: { command: "make", cwd: "/a", content: "x".repeat(30_000) } });
+    expect(ctx.gate.details).toMatch(/too long to be shown whole.*\[\d+ characters not shown\]/s);
+    expect(ctx.gate.details).toContain('Directory: "/a"');
+    expect(choices(ctx.gate)).toEqual(["deny"]);
+    await expect(decide(ctx, ctx.gate.id, "allow")).rejects.toThrow(/only part of the request/);
+  });
+
+  it("nor when they cannot be read", () => {
+    const text = describeHostedPermission({ id: "r1", name: "Bash", kind: "tool", input: { command: "make", deep: 1n } }, "a", { host: "h", directory: "/x", note: "n" });
+    const view = requestView(text.details, "there", text.unreadable);
+    expect(view.partial).toBe(true);
+    expect(view.details).toMatch(/cannot be shown whole.*- input\.deep: \(cannot be shown\)/s);
+  });
+
+  it("the same for an agent of this daemon that an agent there started", async () => {
+    const ctx = await working();
+    const request = { id: "r1", name: "Bash", kind: "tool", input: { command: "make", cwd: "/srv" } };
+    ctx.local.add("kid").pending.push(request);
+    await ctx.runtime.onPermissionRequested({ id: "kid", parentAgentId: "remote-1" }, request);
+    expect(pending(ctx)[0]!.details).toContain("Host: the plugin's own daemon.");
+    expect(pending(ctx)[0]!.details).toContain('Directory: "/srv" (given by the request).');
+  });
+
+  it("a gate of a local agent keeps main's text", () => {
+    expect(describePermission({ id: "r1", name: "Bash", kind: "tool", input: { command: "make", cwd: "/srv" }, description: "Build" }, "agent a")).toEqual({
+      tool: "Bash", summary: "agent a asks to use Bash: make", details: "Agent: agent a.\n\nTool: Bash.\n\nCommand or target:\nmake\n\nBuild",
+    });
   });
 });

@@ -22,6 +22,9 @@ whether the host received it.
   decision is recorded with who took it and "sent, not confirmed by the host", since the agent may have acted on it; if the host
   turns out to have the request still, the same answer is given again (`permission_answer_repeated`). One approval is worth one
   request: as soon as a read shows that the request is gone, the answer is forgotten, and a later one that looks the same opens a new gate.
+- The gate of a hosted request says on which host it runs, and in which directory: the one the request gives, else the step's, and which of
+  the two. Every other field of its `input` and `detail` that the usual text leaves out follows, as JSON on one line. One that cannot be written
+  out leaves only `deny`. (A gate of a local agent is unchanged: it does not show a directory the request gives.)
 - A gate shows a request whole, or up to 20000 characters: then it shows the start and the end, says how many characters are missing, and
   offers `deny` only. A padded command could otherwise hide its end from the human who allows it. The request can still be
   answered in the agent's conversation on its host. `authorize` reads no gate and is unchanged; `allow` rules are compared with the whole
