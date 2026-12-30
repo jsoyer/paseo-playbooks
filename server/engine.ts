@@ -12,6 +12,7 @@ import { parse as parseYaml, stringify as toYaml } from "yaml";
 import type { DismissedFinding, GateWaitCondition, PoolPass, AfterTask, AskChoice, Attempt, AttemptAgent, FanoutChild, FanoutState, Gate, GateDecider, Job, Playbook, RateHold, Run, RunDefinition, RunStep, RunWorktree, Step, StepHost, Transition, VarValue, When } from "../shared/types";
 import { HOSTED_RUN_VERSION, isActive, isUnavailableHold, isAgentlessAttempt, isFanoutAttempt, isManagerless, MAX_FANOUT_PAST, MAX_POOL_PASSES, isPaused, isPipeline, isStepDone, isStepLive, isTerminal, restartBlocker, runningAfterTasks } from "../shared/types";
 import { coerceValue, formatValue, type ListItem, lookup, parseDuration, parseList, renderTemplate, replaceRefs, resolveValue, singleRef, templateRefs } from "../shared/vars";
+import { type AgentKey, attemptAgent, deciderAgent } from "./agent-key";
 import { hostText } from "./host-text";
 import { canSkipAutomaticRetro } from "../shared/cancellation";
 import { stepPromptBindings, type StepPromptMaterial } from "./step-prompt-delta";
@@ -23,9 +24,9 @@ export class EngineError extends Error {}
 
 export interface Effects {
   /** Step agents whose running turn must be interrupted. */
-  cancelAgents: string[];
+  cancelAgents: AgentKey[];
   /** Agents of completed steps, no longer needed: archived to free their sessions. */
-  archiveAgents: string[];
+  archiveAgents: AgentKey[];
   /** Human-readable lines for the manager. */
   notes: string[];
 }
@@ -916,11 +917,11 @@ export function currentAttempt(run: Run, stepId: string): Attempt | null {
   return runStep(run, stepId).attempts.at(-1) ?? null;
 }
 
-/** Finds the run step whose latest attempt belongs to this agent. `hosted: false`: only an attempt without a host, whose agent may have the id of one elsewhere. */
-export function findAttemptByAgent(run: Run, agentId: string, hosted = true): { stepId: string; attempt: Attempt } | null {
+/** Finds the run step whose latest attempt belongs to this agent. */
+export function findAttemptByAgent(run: Run, agent: AgentKey): { stepId: string; attempt: Attempt } | null {
   for (const [stepId, state] of Object.entries(run.steps)) {
     const attempt = state.attempts.at(-1);
-    if (attempt?.agentId === agentId && (hosted || !attempt.host)) return { stepId, attempt };
+    if (attempt && attemptAgent(attempt) === agent) return { stepId, attempt };
   }
   return null;
 }
@@ -973,12 +974,12 @@ function partialOutputs(step: Step, outputs: Record<string, unknown>): Record<st
 /** Stores a step agent's report on its running attempt. */
 export function recordReport(
   run: Run,
-  agentId: string,
+  agent: AgentKey,
   report: { outcome: string; summary: string; outputs: Record<string, unknown> },
   now: string,
   attemptToken?: string,
 ): { stepId: string } {
-  const found = findAttemptByAgent(run, agentId);
+  const found = findAttemptByAgent(run, agent);
   if (!found) throw new EngineError("this agent is not the current attempt of any step");
   const { stepId, attempt } = found;
   if (run.planningOnly && (attempt.report || run.steps[stepId]?.status !== "running")) {
@@ -1043,10 +1044,10 @@ export function recordAutomaticReport(
 /** The step agent's turn ended. Moves a running step to reported. */
 export function endTurn(
   run: Run,
-  agentId: string,
+  agent: AgentKey,
   input: { turnEnd: NonNullable<Attempt["turnEnd"]>; lastMessage: string | null; now: string },
 ): { stepId: string; attempt: Attempt } | null {
-  const found = findAttemptByAgent(run, agentId);
+  const found = findAttemptByAgent(run, agent);
   if (!found) return null;
   const state = run.steps[found.stepId]!;
   if (state.status !== "running") return null;
@@ -1106,7 +1107,7 @@ function finish(run: Run, status: "completed" | "failed" | "canceled", detail: s
     if (state.status !== "running") continue;
     const attempt = state.attempts.at(-1);
     if (attempt) {
-      fx.cancelAgents.push(attempt.agentId);
+      fx.cancelAgents.push(attemptAgent(attempt));
       attempt.turnEnd = "canceled";
       attempt.endedAt = now;
     }
@@ -1223,7 +1224,7 @@ function finishTask(run: Run, taskId: string, status: "completed" | "failed" | "
     if (state.status !== "running") continue;
     const attempt = state.attempts.at(-1);
     if (attempt) {
-      fx.cancelAgents.push(attempt.agentId);
+      fx.cancelAgents.push(attemptAgent(attempt));
       attempt.turnEnd = "canceled";
       attempt.endedAt = now;
     }
@@ -1278,7 +1279,7 @@ function setCompleted(run: Run, stepId: string, now: string, fx: Effects): void 
 /** A completed step's agents are no longer needed. */
 function archiveDone(run: Run, stepId: string, fx: Effects): void {
   if (stepDef(run, stepId).archiveAgents === false) return;
-  fx.archiveAgents.push(...new Set(run.steps[stepId]!.attempts.map((attempt) => attempt.agentId).filter((agentId) => !isAgentlessAttempt(agentId))));
+  fx.archiveAgents.push(...new Set(run.steps[stepId]!.attempts.filter(({ agentId }) => !isAgentlessAttempt(agentId)).map(attemptAgent)));
 }
 
 /**
@@ -1356,7 +1357,7 @@ function endBlock(run: Run, step: Step, prefix: string, outcome: string | undefi
     if (state.status === "running") {
       const attempt = state.attempts.at(-1);
       if (attempt) {
-        fx.cancelAgents.push(attempt.agentId);
+        fx.cancelAgents.push(attemptAgent(attempt));
         attempt.turnEnd = "canceled";
         attempt.endedAt = now;
       }
@@ -1440,7 +1441,7 @@ function performGoto(run: Run, source: string, target: string, feedback: string,
     if (state.status === "running") {
       const attempt = state.attempts.at(-1);
       if (attempt) {
-        fx.cancelAgents.push(attempt.agentId);
+        fx.cancelAgents.push(attemptAgent(attempt));
         attempt.turnEnd = "canceled";
         attempt.endedAt = now;
       }
@@ -1578,7 +1579,7 @@ export function completeStep(
     attempt.savedOutputs = state.outputs;
   }
   if (state.status === "running") {
-    fx.cancelAgents.push(attempt.agentId);
+    fx.cancelAgents.push(attemptAgent(attempt));
     attempt.turnEnd = attempt.turnEnd ?? "canceled";
     attempt.endedAt = attempt.endedAt ?? input.now;
   }
@@ -1878,7 +1879,7 @@ export function decideGate(run: Run, ref: string, decision: GateDecision): { gat
     if (!decision.comment?.trim()) throw new EngineError(`deciding gate "${gate.id}" without a human needs a comment with the reason`);
   }
   // A role agent still deciding stops once someone else decides.
-  if (gate.deciderAgentId && decision.via !== "role") fx.archiveAgents.push(gate.deciderAgentId);
+  if (gate.deciderAgentId && decision.via !== "role") fx.archiveAgents.push(deciderAgent(gate)!);
   const step = stepDef(run, gate.stepId);
   const ask = gate.kind === "ask" ? askTransitionOf(gate, step) : null;
   const picked = ask ? askChoices(ask).find((candidate) => candidate.id === choice.id) : undefined;

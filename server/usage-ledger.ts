@@ -1,12 +1,10 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { type AgentUsage, AgentUsageSchema } from "../shared/analytics";
+import { agentKey } from "./agent-key";
 import { addUsage, type Usage, type UsageReading, usageDelta, UsageSchema } from "../shared/types";
 
 const SAVE_DEBOUNCE_MS = 500;
-
-/** Each agent's place in the ledger: another host may give its agent an id of this daemon. */
-const keyOf = (agentId: string, host: string | undefined) => (host === undefined ? agentId : `${host}/${agentId}`);
 
 export type AgentUsageInfo = Omit<AgentUsage, "usage" | "last" | "agentId" | "at">;
 
@@ -30,7 +28,7 @@ export class UsageLedger {
         try {
           for (const raw of Object.values(JSON.parse(text) as Record<string, unknown>)) {
             const parsed = AgentUsageSchema.safeParse(raw);
-            if (parsed.success) this.agents.set(keyOf(parsed.data.agentId, parsed.data.host), parsed.data);
+            if (parsed.success) this.agents.set(agentKey(parsed.data.agentId, parsed.data.host), parsed.data);
           }
         } catch {
           /* unreadable: start empty */
@@ -53,7 +51,7 @@ export class UsageLedger {
     at = new Date().toISOString(),
   ): Promise<UsageReading & { costUsd: number | null }> {
     await this.load();
-    const key = keyOf(agentId, info.host);
+    const key = agentKey(agentId, info.host);
     const before = this.agents.get(key);
     const delta = usageDelta(before?.last, reading);
     const usage: Usage = addUsage(before?.usage ?? UsageSchema.parse({}), delta);
@@ -71,7 +69,7 @@ export class UsageLedger {
   /** The agent's turns counted so far (0 for an unknown agent). */
   async turnsOf(agentId: string, host?: string): Promise<number> {
     await this.load();
-    return this.agents.get(keyOf(agentId, host))?.usage.turns ?? 0;
+    return this.agents.get(agentKey(agentId, host))?.usage.turns ?? 0;
   }
 
   async list(): Promise<AgentUsage[]> {

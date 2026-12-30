@@ -298,10 +298,11 @@ describe("a nudge that meets the end of the turn", () => {
     const { runtime, remote, store, step, settled } = await setup();
     await runtime.startStep("m", "run_x", "work", "");
     const recording = barrier();
-    const report = vi.spyOn(runtime, "report").mockImplementationOnce(async (...input) => {
+    const internals = runtime as unknown as { recordReport(...input: unknown[]): Promise<string> };
+    const report = vi.spyOn(internals, "recordReport").mockImplementationOnce(async (...input) => {
       await recording.wait();
       report.mockRestore();
-      return runtime.report(...input);
+      return internals.recordReport(...input);
     });
     remote.end("remote-1", block(RESULT));
     await vi.waitFor(() => expect(recording.wait).toHaveBeenCalled());

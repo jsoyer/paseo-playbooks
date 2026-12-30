@@ -390,7 +390,7 @@ describe("5: two prompts for one agent at once", () => {
     slowFirst(ctx, (text) => text.includes("no activity"));
     // The plugin sends it by itself, a second after the last activity.
     const { remoteSends } = ctx.runtime as unknown as { remoteSends: Map<string, { open: number }> };
-    await vi.waitFor(() => expect(remoteSends.get("remote-1")!.open).toBe(1), { timeout: 5_000, interval: 5 });
+    await vi.waitFor(() => expect(remoteSends.get("srv_gpu/remote-1")!.open).toBe(1), { timeout: 5_000, interval: 5 });
     await ctx.runtime.nudgeStep("run_x", "work", "nudge");
     expect(texts(ctx)).toEqual([expect.stringContaining("no activity"), "nudge"]);
   });

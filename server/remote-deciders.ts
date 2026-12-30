@@ -23,7 +23,7 @@ export interface RemoteDecidersRuntime {
   settle(runId: string, gateId: string, host: StepHost, agentId: string, owed: OwedPrompt): Promise<string | null>;
   recordUsage(runId: string, gateId: string): Promise<void>;
   /** As `report_gate_decision`, with the same checks. Returns why the gate refused it, or null. */
-  decide(agentId: string, decision: { decision: string; comment: string }): Promise<string | null>;
+  decide(runId: string, gateId: string, decision: { decision: string; comment: string }): Promise<string | null>;
   escalate(runId: string, gateId: string, reason: string): Promise<void>;
   /** The decider is no longer needed. */
   finish(runId: string, gateId: string, agentId: string): Promise<void>;
@@ -39,6 +39,7 @@ export interface RemoteDecidersRuntime {
  * accepts decides it; whatever else happens, a human does.
  */
 export class RemoteDeciders {
+  /** `runId/gateId`: a gate has one decider. */
   private readonly watched = new Set<string>();
 
   constructor(private readonly runtime: RemoteDecidersRuntime) {}
@@ -51,8 +52,9 @@ export class RemoteDeciders {
   }
 
   watch(runId: string, gateId: string, agentId: string): void {
-    if (this.watched.has(agentId)) return;
-    this.watched.add(agentId);
+    const key = `${runId}/${gateId}`;
+    if (this.watched.has(key)) return;
+    this.watched.add(key);
     void this.follow(runId, gateId, agentId)
       .catch((error: unknown) => `the plugin could not follow it: ${hostText(error instanceof Error ? error.message : String(error))}`)
       .then(async (reason) => {
@@ -61,7 +63,7 @@ export class RemoteDeciders {
         await this.runtime.finish(runId, gateId, agentId);
       })
       .catch((error: unknown) => console.error(`[playbooks] could not close the decider of gate ${gateId} of ${runId}:`, error instanceof Error ? error.message : error))
-      .finally(() => this.watched.delete(agentId));
+      .finally(() => this.watched.delete(key));
   }
 
   /** Follows the decider until the gate is decided (null), or returns why a human must decide it. */
@@ -111,7 +113,7 @@ export class RemoteDeciders {
       const read = parseRemoteDecision(turn.text);
       // Its usage was read meanwhile: a gate that is closed or left to a human by now is not decided.
       if (!this.open(runId, gateId, agentId)) return null;
-      const problem = read.ok ? await runtime.decide(agentId, read.decision) : read.error;
+      const problem = read.ok ? await runtime.decide(runId, gateId, read.decision) : read.error;
       if (problem === null) return null;
       if (reminded || !(await runtime.send(host, agentId, runtime.reminder(runId, gateId, problem)))) return `its agent on host "${host.serverId}" ended without a usable decision: ${problem}`;
       reminded = true;

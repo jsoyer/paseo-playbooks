@@ -1146,9 +1146,9 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
         includeToolDetail: z.boolean().default(false).describe("Also show each tool call's input and output (clipped)"),
         maxChars: z.number().int().min(100).max(20000).default(2000).describe("Characters kept per message or detail (default 2000)"),
       }),
-      execute: ({ agentId, limit, before, includeReasoning, includeToolDetail, maxChars }) =>
+      execute: ({ agentId, limit, before, includeReasoning, includeToolDetail, maxChars }, { agent }) =>
         guard(async () => {
-          const page = await runtime.readTimeline(agentId, { limit, before });
+          const page = await runtime.readTimeline(agentId, { limit, before }, agent.id);
           const text = conversationText(page.entries as never, { includeReasoning, includeToolDetail, maxChars });
           const result = { agentId, hasOlder: page.hasOlder, before: page.hasOlder ? page.startCursor : null, entries: page.entries.length };
           return ok(`${text || "(nothing to show in these entries)"}\n\n${JSON.stringify(result)}`, result);
@@ -1602,7 +1602,7 @@ export function stepTool(runtime: Runtime): AgentToolDefinition {
     }),
     execute: (input, { agent }) =>
       guard(async () => {
-        const repaired = repairReport(input, runtime.outcomesOf(agent.id));
+        const repaired = repairReport(input, await runtime.outcomesOf(agent.id));
         if (!repaired.report) throw new UserError(repaired.error!);
         const stepId = await runtime.report(agent.id, repaired.report, repaired.note, input.attemptToken);
         return ok(`Report for "${stepId}" recorded${repaired.note ? ` (${repaired.note})` : ""}. Stop here: end your turn.`);

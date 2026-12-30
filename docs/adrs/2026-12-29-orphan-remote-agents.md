@@ -17,7 +17,7 @@ stays there, idle, and nothing in the run names it. Archiving the wrong agent wo
   - `playbooks/run` is the run asked for, which is in this plugin's store, and `playbooks/step` with a number in `playbooks/attempt`, or
     `playbooks/gate`, is the step or gate asked for. The labels are compared here, whatever the host filtered.
   - No other agent started it: a subagent is its parent's business.
-  - No attempt or gate of any run knows its id, and no creation for this run is waiting for its answer.
+  - No attempt or gate of any run has this agent of this host, and no creation for this run is waiting for its answer.
 - The run's history says so (`remote_agent_orphan`). The archiving itself is saved and repeated like any other (`remoteStops`).
 - A list that fails or takes over 15 seconds is skipped. It never keeps a step from starting. At most 20 agents are archived at a time.
 
