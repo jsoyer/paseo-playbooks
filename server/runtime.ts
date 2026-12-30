@@ -1,3 +1,4 @@
+import { verifyResources } from "./role-resources";
 import type { StepDiscovery } from "./step-discovery";
 import { runTreeIds } from "./run-tree";
 import { enablePlanningOnly, guardDecider, guardPlanning } from "./planning-only";
@@ -2756,6 +2757,7 @@ export class Runtime {
     guardDecider(run, gate, null);
     const role = run.playbook.roles[gate.decider.role ?? ""];
     if (!role) throw new UserError(`role "${gate.decider.role}" is not in the run's playbook`);
+    await verifyResources(role, engine.workDir(run));
     const choices = choicesOfGate(gate, engine.stepDef(run, gate.stepId));
     const host = this.deciderHost(run, gate);
     if (host) return this.dispatchRemoteDecider(run, gate, role, choices, host);
@@ -6596,6 +6598,7 @@ export class Runtime {
       await this.store.mutate(run.id, (current) => void (current.worktree = worktree));
       run = this.store.get(run.id)!;
     }
+    await verifyResources(role, engine.workDir(run));
     const reviewed = engine.requireReview(run, stepId, nowIso());
     if (reviewed && await checkoutSnapshot(engine.workDir(run)) !== reviewed.revision + "\n") {
       throw new UserError("Implementation checkout changed. Restore the authorized clean revision and repeat review.");
@@ -8812,6 +8815,7 @@ export class Runtime {
     if (attempt.report) throw new UserError(`step "${stepId}" attempt ${attempt.n} already reported ${attempt.report.outcome}: call complete_step (or nudge_step without model)`);
     const config = await this.stepAgentConfig(run, step, isManagerless(run) ? MANAGERLESS_STEP_TOOL_NAMES : STEP_TOOL_NAMES, model);
     const role = run.playbook.roles[step.role]!;
+    await verifyResources(role, engine.workDir(run));
     guardPlanning(this.store.get(runId)!, stepId);
     const agent = await this.createStepAgent(run, stepId, attempt.n,
       withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, run) }),
@@ -9710,6 +9714,7 @@ export class Runtime {
       return false;
     }
     const role = run.playbook.roles[step.role]!;
+    await verifyResources(role, engine.workDir(probe));
     let agent;
     this.guardDispatch(runId, stepId, agentId, attempt.n);
     try {

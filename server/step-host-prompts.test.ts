@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { answerLost, block, history, playbook, RESULT, setup } from "../test/step-host-fixture";
 
+import type { Playbook, Role, Step } from "../shared/types";
+import { remoteStepSystemPrompt } from "./prompts";
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 type Ctx = Awaited<ReturnType<typeof setup>>;
 const REUSE = playbook({ retries: 3 }).replace("prompt:", "reentry: { reuse_agent: true }, prompt:");
@@ -226,5 +228,14 @@ describe("what the mark leaves behind", () => {
     expect(step().attempts[0]).not.toHaveProperty("owed");
     expect(step().attempts[0]).not.toHaveProperty("prompts");
     expect(local.agents.get(step().attempts[0]!.agentId)!.sent.join()).not.toContain("[playbooks prompt");
+  });
+});
+
+describe("role resources on another host", () => {
+  it("points the agent at the files of the host's checkout", () => {
+    const role = { id: "worker", title: "Worker", instructions: "Work.", resources: [{ kind: "skill", name: "links", folder: ".paseo/plugins/playbooks/profiles/docs", description: "Check links", digest: "0" }] } as unknown as Role;
+    const step = { id: "work", outcomes: ["success"], outputs: {} } as unknown as Step;
+    const prompt = remoteStepSystemPrompt({ title: "Release" } as unknown as Playbook, step, role, { serverId: "gpu", cwd: "/srv/repo" });
+    expect(prompt).toContain("- skill links: Check links (/srv/repo/.paseo/plugins/playbooks/profiles/docs/skills/links/SKILL.md)");
   });
 });
